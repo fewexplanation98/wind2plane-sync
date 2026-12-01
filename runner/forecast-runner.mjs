@@ -79,11 +79,25 @@ if (blockedUntil > Date.now() && !(DRY && FORCE)) {
 
 // ---------------------------------------------------------------- metadata
 const now = Date.now();
-const metadata = await Promise.allSettled(models.map(async id => {
-  const response = await fetch(`${BASE}/data/${META_IDS[id] ?? id}/static/meta.json`, { cache: "no-store", signal: AbortSignal.timeout(8000) });
+async function readRunMetadata(id) {
+  const url = `${BASE}/data/${META_IDS[id] ?? id}/static/meta.json`;
+  const request = () => fetch(url, { cache: "no-store", signal: AbortSignal.timeout(15000) });
+  let response = await request().catch(error => {
+    log(`${id}: metadata request failed (${error.message}); retrying once`);
+    return null;
+  });
+  if (!response || response.status >= 500) {
+    if (response) {
+      log(`${id}: metadata HTTP ${response.status}; retrying once`);
+      await response.body?.cancel();
+    }
+    await sleep(Math.min(RETRY_DELAY_MS, 4000));
+    response = await request();
+  }
   if (!response.ok) throw new Error("Metadata HTTP " + response.status);
   return response.json();
-}));
+}
+const metadata = await Promise.allSettled(models.map(readRunMetadata));
 const due = [];
 models.forEach((id, index) => {
   const meta = metadata[index];
@@ -91,7 +105,7 @@ models.forEach((id, index) => {
   if (!Number.isFinite(run) || !Number.isFinite(available)) { log(`${id}: run metadata unavailable (${meta.reason?.message ?? "invalid"})`); return; }
   const stored = runs[id] ?? 0;
   const isDue = FORCE || (run > stored && available * 1000 + AVAILABILITY_MARGIN_MS <= now);
-  log(`${id}: run ${new Date(run * 1000).toISOString()} · stored ${stored ? new Date(stored * 1000).toISOString() : "none"} · ${isDue ? "DUE" : "up to date"}`);
+  log(`${id}: run ${new Date(run * 1000).toISOString()} · stored ${stored ? new Date(stored * 1000).toISOString() : "none"} · ${isDue ? "DUE" : run > stored ? "waiting for availability margin" : "up to date"}`);
   if (isDue) due.push({ id, run });
 });
 
