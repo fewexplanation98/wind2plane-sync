@@ -26,6 +26,15 @@ const RETRY_DELAY_MS = Number(env.RETRY_DELAY_MS ?? 8000);
 const FIELDS = ["wind_speed_10m", "wind_gusts_10m", "wind_direction_10m", "is_day"];
 const DEFAULT_MODELS = ["knmi_harmonie_arome_netherlands", "meteofrance_arome_france_hd", "icon_d2", "icon_eu", "ecmwf_ifs", "gfs_global"];
 const META_IDS = { icon_d2: "dwd_icon_d2", icon_eu: "dwd_icon_eu", gfs_global: "ncep_gfs013" };
+// UTC cycle spacing and estimated time before probing the exact-run archive.
+const EXACT_RUN_CYCLES = {
+  knmi_harmonie_arome_netherlands: [1, 2.5],
+  meteofrance_arome_france_hd: [3, 5],
+  icon_d2: [3, 2],
+  icon_eu: [6, 4],
+  ecmwf_ifs: [6, 6],
+  gfs_global: [6, 4]
+};
 const AVAILABILITY_MARGIN_MS = 10 * 60000;   // same margin the Worker used
 
 const lines = [];
@@ -87,15 +96,16 @@ models.forEach((id, index) => {
 });
 
 // The forecast archive can have a run before the corresponding metadata advances.
-async function syncExactRuns() {
-  if (DRY || env.OPEN_METEO_BASE) return;
+async function syncExactRuns(upToDate = new Set()) {
+  if (DRY || env.OPEN_METEO_BASE) return 0;
   const hourMs = 3600000;
   let saved = 0;
-  const candidates = [["icon_d2", 3, 2], ["icon_eu", 6, 4]];
-  if (metadata[models.indexOf("ecmwf_ifs")]?.status === "rejected") candidates.push(["ecmwf_ifs", 6, 6]);
-  for (const [id, interval, lag] of candidates) {
-    if (!models.includes(id) || due.some(model => model.id === id)) continue;
-    const run = Math.floor((now - lag * hourMs) / (interval * hourMs)) * interval * 3600;
+  for (const id of models) {
+    const cycle = EXACT_RUN_CYCLES[id];
+    if (!cycle || upToDate.has(id)) continue;
+    const [interval, lag] = cycle;
+    const expected = Math.floor((now - lag * hourMs) / (interval * hourMs)) * interval * 3600;
+    const run = Math.max(expected, due.find(model => model.id === id)?.run ?? 0);
     if (run <= (runs[id] ?? 0)) continue;
     const runTime = new Date(run * 1000).toISOString().slice(0, 16);
     const query = new URLSearchParams({
@@ -167,10 +177,17 @@ for (let attempt = 1; ; attempt++) {
     if (response.status < 500 || attempt === 2) break;
     log(`Open-Meteo HTTP ${response.status}, retrying once`);
   } catch (error) {
-    if (attempt === 2) fail("Open-Meteo connection failed: " + error.message);
+    if (attempt === 2) { log("Open-Meteo connection failed: " + error.message); break; }
     log("Open-Meteo connection failed, retrying once");
   }
   await sleep(RETRY_DELAY_MS);
+}
+if (!response || response.status >= 500) {
+  log(`Open-Meteo batch unavailable (${response?.status ?? "network error"}); trying exact model runs.`);
+  const recovered = await syncExactRuns();
+  if (!recovered) fail("Forecast batch unavailable and no exact run could be stored");
+  log(`Stored ${recovered} exact model run(s).`);
+  finish(0);
 }
 const quota = Object.fromEntries(["cost", "limit", "remaining", "window", "reset"].map(name => [name, response.headers.get("x-ratelimit-" + name)]));
 log(`Open-Meteo HTTP ${response.status} · ${due.length} models · ${spots.length} spots · quota ${JSON.stringify(quota)}`);
@@ -199,6 +216,7 @@ if (locations.length !== spots.length) fail(`Incomplete location forecast: ${loc
 
 // ---------------------------------------------------------------- split and push
 let failures = 0, stored = 0;
+const handled = new Set();
 for (const model of due) {
   const suffix = due.length > 1 ? "_" + model.id : "";
   const forecast = locations.map(({ hourly, hourly_units, ...location }) => ({
@@ -213,8 +231,9 @@ for (const model of due) {
   const result = await worker("/api/forecast/ingest", { method: "POST", body: JSON.stringify({ type: "model", id: model.id, run: model.run, spot_ids: spots.map(spot => spot.id), forecast }) });
   if (!result.ok) { log(`${model.id}: Worker rejected the data, HTTP ${result.status} ${JSON.stringify(result.body)}`); failures++; continue; }
   log(`${model.id}: ${result.body.stored ? "stored" : "not stored (" + result.body.reason + ")"}`);
+  handled.add(model.id);
   if (result.body.stored) stored++;
 }
-await syncExactRuns();
+stored += await syncExactRuns(handled);
 log(DRY ? "Dry run complete." : `Done: ${stored} stored, ${failures} failed.`);
 finish(failures ? 1 : 0);
