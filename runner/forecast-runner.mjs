@@ -87,10 +87,13 @@ models.forEach((id, index) => {
 });
 
 // The forecast archive can have a run before the corresponding metadata advances.
-async function syncIconRuns() {
+async function syncExactRuns() {
   if (DRY || env.OPEN_METEO_BASE) return;
   const hourMs = 3600000;
-  for (const [id, interval, lag] of [["icon_d2", 3, 2], ["icon_eu", 6, 4]]) {
+  let saved = 0;
+  const candidates = [["icon_d2", 3, 2], ["icon_eu", 6, 4]];
+  if (metadata[models.indexOf("ecmwf_ifs")]?.status === "rejected") candidates.push(["ecmwf_ifs", 6, 6]);
+  for (const [id, interval, lag] of candidates) {
     if (!models.includes(id) || due.some(model => model.id === id)) continue;
     const run = Math.floor((now - lag * hourMs) / (interval * hourMs)) * interval * 3600;
     if (run <= (runs[id] ?? 0)) continue;
@@ -116,7 +119,7 @@ async function syncIconRuns() {
         const result = await worker("/api/forecast/ingest", { method: "POST", body: JSON.stringify({
           type: "rate_limit", retry_after_seconds: Number.isFinite(seconds) ? seconds : fallback, reason
         }) });
-        if (!result.ok) fail("Worker could not persist the ICON cooldown");
+        if (!result.ok) fail("Worker could not persist the exact-run cooldown");
         log(id + ": Single Runs API rate limited; cooldown saved");
         finish(0);
       }
@@ -132,18 +135,21 @@ async function syncIconRuns() {
       const result = await worker("/api/forecast/ingest", { method: "POST", body: JSON.stringify({
         type: "model", id, run, spot_ids: spots.map(spot => spot.id), forecast
       }) });
+      if (result.ok && result.body.stored) saved++;
       log(id + ": exact run " + runTime + "Z " +
         (result.ok ? result.body.stored ? "stored" : result.body.reason : "rejected, HTTP " + result.status));
     } catch (error) {
       log(id + ": exact run check failed: " + error.message);
     }
   }
+  return saved;
 }
 
 if (!due.length) {
-  await syncIconRuns();
+  const saved = await syncExactRuns();
+  if (!saved && metadata.every(result => result.status === "rejected")) fail("Open-Meteo run metadata unavailable for every model");
   if (!DRY) await worker("/api/forecast/ingest", { method: "POST", body: JSON.stringify({ type: "heartbeat" }) });
-  log("No new model run.");
+  log(saved ? `Stored ${saved} exact model run(s).` : "No new model run among reachable metadata.");
   finish(0);
 }
 
@@ -209,6 +215,6 @@ for (const model of due) {
   log(`${model.id}: ${result.body.stored ? "stored" : "not stored (" + result.body.reason + ")"}`);
   if (result.body.stored) stored++;
 }
-await syncIconRuns();
+await syncExactRuns();
 log(DRY ? "Dry run complete." : `Done: ${stored} stored, ${failures} failed.`);
 finish(failures ? 1 : 0);
