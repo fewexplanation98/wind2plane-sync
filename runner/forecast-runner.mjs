@@ -86,7 +86,62 @@ models.forEach((id, index) => {
   if (isDue) due.push({ id, run });
 });
 
+// The forecast archive can have a run before the corresponding metadata advances.
+async function syncIconRuns() {
+  if (DRY || env.OPEN_METEO_BASE) return;
+  const hourMs = 3600000;
+  for (const [id, interval, lag] of [["icon_d2", 3, 2], ["icon_eu", 6, 4]]) {
+    if (!models.includes(id) || due.some(model => model.id === id)) continue;
+    const run = Math.floor((now - lag * hourMs) / (interval * hourMs)) * interval * 3600;
+    if (run <= (runs[id] ?? 0)) continue;
+    const runTime = new Date(run * 1000).toISOString().slice(0, 16);
+    const query = new URLSearchParams({
+      latitude: spots.map(spot => spot.lat).join(","),
+      longitude: spots.map(spot => spot.lon).join(","),
+      hourly: FIELDS.join(","), models: id, run: runTime, wind_speed_unit: "kn",
+      timezone: "Europe/Amsterdam"
+    });
+    try {
+      const response = await fetch("https://single-runs-api.open-meteo.com/v1/forecast?" + query,
+        { signal: AbortSignal.timeout(30000) });
+      if (response.status === 429) {
+        const retryAfter = response.headers.get("retry-after");
+        const seconds = /^\d+$/.test(retryAfter ?? "") ? Number(retryAfter) :
+          retryAfter ? Math.max(0, Math.ceil((Date.parse(retryAfter) - Date.now()) / 1000)) : NaN;
+        const reason = (await response.json().catch(() => null))?.reason ?? "Single Runs API rate limit";
+        const reset = new Date();
+        reset.setUTCHours(24, 1, 0, 0);
+        const fallback = /daily/i.test(reason) ? Math.ceil((reset.getTime() - Date.now()) / 1000) :
+          /hourly/i.test(reason) ? 3660 : 1800;
+        const result = await worker("/api/forecast/ingest", { method: "POST", body: JSON.stringify({
+          type: "rate_limit", retry_after_seconds: Number.isFinite(seconds) ? seconds : fallback, reason
+        }) });
+        if (!result.ok) fail("Worker could not persist the ICON cooldown");
+        log(id + ": Single Runs API rate limited; cooldown saved");
+        finish(0);
+      }
+      if (!response.ok) { log(id + ": exact run " + runTime + "Z unavailable (HTTP " + response.status + ")"); continue; }
+      const forecast = await response.json();
+      if (!Array.isArray(forecast) || forecast.length !== spots.length || !forecast.every(({ hourly }) =>
+        Array.isArray(hourly?.time) && hourly.time.length >= 24 &&
+        FIELDS.every(field => hourly[field]?.length === hourly.time.length) &&
+        ["wind_speed_10m", "wind_gusts_10m", "wind_direction_10m"].every(field => hourly[field].some(Number.isFinite)))) {
+        log(id + ": exact run has incomplete forecast data");
+        continue;
+      }
+      const result = await worker("/api/forecast/ingest", { method: "POST", body: JSON.stringify({
+        type: "model", id, run, spot_ids: spots.map(spot => spot.id), forecast
+      }) });
+      log(id + ": exact run " + runTime + "Z " +
+        (result.ok ? result.body.stored ? "stored" : result.body.reason : "rejected, HTTP " + result.status));
+    } catch (error) {
+      log(id + ": exact run check failed: " + error.message);
+    }
+  }
+}
+
 if (!due.length) {
+  await syncIconRuns();
   if (!DRY) await worker("/api/forecast/ingest", { method: "POST", body: JSON.stringify({ type: "heartbeat" }) });
   log("No new model run.");
   finish(0);
@@ -154,5 +209,6 @@ for (const model of due) {
   log(`${model.id}: ${result.body.stored ? "stored" : "not stored (" + result.body.reason + ")"}`);
   if (result.body.stored) stored++;
 }
+await syncIconRuns();
 log(DRY ? "Dry run complete." : `Done: ${stored} stored, ${failures} failed.`);
 finish(failures ? 1 : 0);
