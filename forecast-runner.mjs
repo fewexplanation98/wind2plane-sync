@@ -1,0 +1,158 @@
+#!/usr/bin/env node
+// Wind2Plane forecast runner (GitHub Actions or any machine with Node >= 18).
+//
+// Every execution: read the Worker's state, check the Open-Meteo run metadata
+// and, only if some model has a newer run, download those models in ONE batch
+// and push them to the Worker. A 429 is reported to the Worker, which stores
+// the cooldown, so the next execution (a fresh runner) still honours it.
+//
+// Environment:
+//   WORKER_URL              https://<your site>             (required)
+//   FORECAST_INGEST_TOKEN   shared secret, >= 32 chars       (required unless DRY_RUN)
+//   DRY_RUN=1               download but never write anywhere; needs no token
+//   FORCE_ALL=1             treat every model as due (use with DRY_RUN for the full-batch test)
+//   OPEN_METEO_BASE         default https://api.open-meteo.com
+
+import { appendFileSync } from "node:fs";
+
+const env = process.env;
+const WORKER = (env.WORKER_URL ?? "").replace(/\/+$/, "");
+const TOKEN = env.FORECAST_INGEST_TOKEN ?? "";
+const BASE = (env.OPEN_METEO_BASE ?? "https://api.open-meteo.com").replace(/\/+$/, "");
+const flag = name => /^(1|true)$/i.test(env[name] ?? "");
+const DRY = flag("DRY_RUN"), FORCE = flag("FORCE_ALL");
+const RETRY_DELAY_MS = Number(env.RETRY_DELAY_MS ?? 8000);
+
+const FIELDS = ["wind_speed_10m", "wind_gusts_10m", "wind_direction_10m", "is_day"];
+const DEFAULT_MODELS = ["knmi_harmonie_arome_netherlands", "meteofrance_arome_france_hd", "icon_d2", "icon_eu", "ecmwf_ifs", "gfs_global"];
+const META_IDS = { icon_d2: "dwd_icon_d2", icon_eu: "dwd_icon_eu", gfs_global: "ncep_gfs013" };
+const AVAILABILITY_MARGIN_MS = 10 * 60000;   // same margin the Worker used
+
+const lines = [];
+const log = message => { console.log(message); lines.push(message); };
+const finish = code => {
+  if (env.GITHUB_STEP_SUMMARY) { try { appendFileSync(env.GITHUB_STEP_SUMMARY, "### Wind2Plane forecast sync\n\n```\n" + lines.join("\n") + "\n```\n"); } catch {} }
+  process.exit(code);
+};
+const fail = message => { console.error("::error::" + message); lines.push("ERROR " + message); finish(1); };
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+if (!WORKER) fail("WORKER_URL is not set");
+if (!DRY && TOKEN.length < 32) fail("FORECAST_INGEST_TOKEN is missing or shorter than 32 characters");
+
+const auth = { authorization: "Bearer " + TOKEN };
+async function worker(path, init = {}) {
+  const response = await fetch(WORKER + path, { ...init, headers: { ...auth, "content-type": "application/json", ...init.headers }, signal: AbortSignal.timeout(30000) });
+  const body = await response.json().catch(() => null);
+  return { status: response.status, ok: response.ok, body };
+}
+
+// ---------------------------------------------------------------- state
+let spots, models, runs = {}, blockedUntil = 0;
+if (DRY) {
+  // Dry run needs nothing from the Worker except the public catalogue.
+  const catalogue = await (await fetch(WORKER + "/spots.json", { signal: AbortSignal.timeout(30000) })).json().catch(() => null);
+  if (!Array.isArray(catalogue?.spots)) fail("Cannot read " + WORKER + "/spots.json");
+  spots = catalogue.spots.map(spot => ({ id: spot.id, lat: spot.location.lat, lon: spot.location.lon }));
+  models = DEFAULT_MODELS;
+  log("DRY RUN: nothing is written to the Worker");
+} else {
+  const state = await worker("/api/forecast/ingest");
+  if (!state.ok) fail("Worker state request failed: HTTP " + state.status + " " + JSON.stringify(state.body));
+  ({ spots, models, runs, blocked_until: blockedUntil } = state.body);
+}
+log(`Spots: ${spots.length} · models: ${models.length}`);
+
+if (blockedUntil > Date.now() && !(DRY && FORCE)) {
+  log(`Cooldown active until ${new Date(blockedUntil).toISOString()}; no request to Open-Meteo.`);
+  finish(0);
+}
+
+// ---------------------------------------------------------------- metadata
+const now = Date.now();
+const metadata = await Promise.allSettled(models.map(async id => {
+  const response = await fetch(`${BASE}/data/${META_IDS[id] ?? id}/static/meta.json`, { cache: "no-store", signal: AbortSignal.timeout(8000) });
+  if (!response.ok) throw new Error("Metadata HTTP " + response.status);
+  return response.json();
+}));
+const due = [];
+models.forEach((id, index) => {
+  const meta = metadata[index];
+  const run = meta.value?.last_run_initialisation_time, available = meta.value?.last_run_availability_time;
+  if (!Number.isFinite(run) || !Number.isFinite(available)) { log(`${id}: run metadata unavailable (${meta.reason?.message ?? "invalid"})`); return; }
+  const stored = runs[id] ?? 0;
+  const isDue = FORCE || (run > stored && available * 1000 + AVAILABILITY_MARGIN_MS <= now);
+  log(`${id}: run ${new Date(run * 1000).toISOString()} · stored ${stored ? new Date(stored * 1000).toISOString() : "none"} · ${isDue ? "DUE" : "up to date"}`);
+  if (isDue) due.push({ id, run });
+});
+
+if (!due.length) {
+  if (!DRY) await worker("/api/forecast/ingest", { method: "POST", body: JSON.stringify({ type: "heartbeat" }) });
+  log("No new model run.");
+  finish(0);
+}
+
+// ---------------------------------------------------------------- batch
+const params = new URLSearchParams({
+  latitude: spots.map(spot => spot.lat).join(","),
+  longitude: spots.map(spot => spot.lon).join(","),
+  hourly: FIELDS.join(","), models: due.map(model => model.id).join(","), wind_speed_unit: "kn",
+  timezone: "Europe/Amsterdam", forecast_days: "7"
+});
+let response;
+for (let attempt = 1; ; attempt++) {
+  try {
+    response = await fetch(`${BASE}/v1/forecast?${params}`, { signal: AbortSignal.timeout(60000) });
+    if (response.status < 500 || attempt === 2) break;
+    log(`Open-Meteo HTTP ${response.status}, retrying once`);
+  } catch (error) {
+    if (attempt === 2) fail("Open-Meteo connection failed: " + error.message);
+    log("Open-Meteo connection failed, retrying once");
+  }
+  await sleep(RETRY_DELAY_MS);
+}
+const quota = Object.fromEntries(["cost", "limit", "remaining", "window", "reset"].map(name => [name, response.headers.get("x-ratelimit-" + name)]));
+log(`Open-Meteo HTTP ${response.status} · ${due.length} models · ${spots.length} spots · quota ${JSON.stringify(quota)}`);
+
+if (response.status === 429) {
+  // Never retried. Persist the cooldown in the Worker so the next runner honours it.
+  const error = await response.json().catch(() => null);
+  const reason = typeof error?.reason === "string" ? error.reason : "";
+  const header = response.headers.get("retry-after");
+  let seconds = header && /^\d+$/.test(header) ? Number(header) : header ? Math.ceil((Date.parse(header) - Date.now()) / 1000) : NaN;
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    const date = new Date();
+    seconds = /daily/i.test(reason) ? Math.ceil((Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1, 0, 1) - date.getTime()) / 1000)
+      : /hourly/i.test(reason) ? 3660 : /minut/i.test(reason) ? 120 : 1800;
+  }
+  log(`429 from Open-Meteo: ${reason || "no reason given"} · waiting ${Math.round(seconds / 60)} min`);
+  console.log(`::warning::Open-Meteo 429 (${reason}); cooldown ${Math.round(seconds / 60)} min`);
+  if (!DRY) await worker("/api/forecast/ingest", { method: "POST", body: JSON.stringify({ type: "rate_limit", retry_after_seconds: seconds, reason }) });
+  finish(0);   // not a failure of the job: the Worker keeps serving the last good data
+}
+if (!response.ok) fail("Open-Meteo HTTP " + response.status);
+
+const payload = await response.json();
+const locations = Array.isArray(payload) ? payload : [payload];
+if (locations.length !== spots.length) fail(`Incomplete location forecast: ${locations.length}/${spots.length}`);
+
+// ---------------------------------------------------------------- split and push
+let failures = 0, stored = 0;
+for (const model of due) {
+  const suffix = due.length > 1 ? "_" + model.id : "";
+  const forecast = locations.map(({ hourly, hourly_units, ...location }) => ({
+    ...location,
+    hourly: { time: hourly?.time, ...Object.fromEntries(FIELDS.map(field => [field, hourly?.[field + suffix]])) },
+    hourly_units: { time: hourly_units?.time, ...Object.fromEntries(FIELDS.map(field => [field, hourly_units?.[field + suffix]])) }
+  }));
+  if (!forecast.every(({ hourly }) => Array.isArray(hourly.time) && hourly.time.length > 0 && FIELDS.every(field => hourly[field]?.length === hourly.time.length))) {
+    log(`${model.id}: incomplete model forecast, skipped`); failures++; continue;
+  }
+  if (DRY) { log(`${model.id}: ${forecast.length} locations, ${forecast[0].hourly.time.length} hours (dry run, not sent)`); continue; }
+  const result = await worker("/api/forecast/ingest", { method: "POST", body: JSON.stringify({ type: "model", id: model.id, run: model.run, spot_ids: spots.map(spot => spot.id), forecast }) });
+  if (!result.ok) { log(`${model.id}: Worker rejected the data, HTTP ${result.status} ${JSON.stringify(result.body)}`); failures++; continue; }
+  log(`${model.id}: ${result.body.stored ? "stored" : "not stored (" + result.body.reason + ")"}`);
+  if (result.body.stored) stored++;
+}
+log(DRY ? "Dry run complete." : `Done: ${stored} stored, ${failures} failed.`);
+finish(failures ? 1 : 0);
