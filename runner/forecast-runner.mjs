@@ -80,15 +80,21 @@ if (blockedUntil > Date.now() && !(DRY && FORCE)) {
 // ---------------------------------------------------------------- metadata
 const now = Date.now();
 function handleProviderOutage(message) {
-  // Allow two missed model cycles beyond the usual publication delay.
-  const stale = models.filter(id => {
+  const missing = models.filter(id => !Number.isFinite(runs[id]));
+  const delayed = models.filter(id => {
     const [cycleHours, lagHours] = EXACT_RUN_CYCLES[id];
-    const run = runs[id];
-    return !Number.isFinite(run) || now - run * 1000 > (lagHours + 2 * cycleHours) * 3600000;
+    return now - runs[id] * 1000 > (lagHours + 2 * cycleHours) * 3600000;
   });
-  if (DRY || stale.length) fail(message + (stale.length ? " · missing or stale: " + stale.join(", ") : ""));
-  log("WARNING " + message + " · cached runs still within their freshness limits; next timer will retry.");
-  console.log("::warning::" + message + "; serving cached runs");
+  const overdue = delayed.filter(id => {
+    const [cycleHours, lagHours] = EXACT_RUN_CYCLES[id];
+    return now - runs[id] * 1000 > (lagHours + 2 * cycleHours + 3) * 3600000;
+  });
+  if (DRY || missing.length || delayed.length >= 2 || overdue.length) {
+    fail(message + " · missing or stale: " + [...missing, ...delayed].join(", "));
+  }
+  const detail = delayed.length ? " · delayed model: " + delayed.join(", ") : "";
+  log("WARNING " + message + detail + " · serving cached runs; next timer will retry.");
+  console.log("::warning::" + message + detail + "; serving cached runs");
   finish(0);
 }
 async function readRunMetadata(id) {
