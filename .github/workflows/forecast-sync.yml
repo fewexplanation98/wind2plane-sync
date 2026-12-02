@@ -1,10 +1,7 @@
 name: Wind2Plane forecast sync
 
-# GitHub cron is best effort: runs can start several minutes late or be skipped
-# under load. That is fine, because every run only downloads models with a new run.
+# cron-job.org dispatches this workflow every 30 minutes.
 on:
-  schedule:
-    - cron: "7,37 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:

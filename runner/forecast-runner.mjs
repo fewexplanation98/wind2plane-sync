@@ -79,6 +79,18 @@ if (blockedUntil > Date.now() && !(DRY && FORCE)) {
 
 // ---------------------------------------------------------------- metadata
 const now = Date.now();
+function handleProviderOutage(message) {
+  // Allow two missed model cycles beyond the usual publication delay.
+  const stale = models.filter(id => {
+    const [cycleHours, lagHours] = EXACT_RUN_CYCLES[id];
+    const run = runs[id];
+    return !Number.isFinite(run) || now - run * 1000 > (lagHours + 2 * cycleHours) * 3600000;
+  });
+  if (DRY || stale.length) fail(message + (stale.length ? " · missing or stale: " + stale.join(", ") : ""));
+  log("WARNING " + message + " · cached runs still within their freshness limits; next timer will retry.");
+  console.log("::warning::" + message + "; serving cached runs");
+  finish(0);
+}
 async function readRunMetadata(id) {
   const url = `${BASE}/data/${META_IDS[id] ?? id}/static/meta.json`;
   const request = () => fetch(url, { cache: "no-store", signal: AbortSignal.timeout(15000) });
@@ -92,9 +104,10 @@ async function readRunMetadata(id) {
       await response.body?.cancel();
     }
     await sleep(Math.min(RETRY_DELAY_MS, 4000));
-    response = await request();
+    try { response = await request(); }
+    catch (error) { throw Object.assign(error, { transient: true }); }
   }
-  if (!response.ok) throw new Error("Metadata HTTP " + response.status);
+  if (!response.ok) throw Object.assign(new Error("Metadata HTTP " + response.status), { transient: response.status >= 500 });
   return response.json();
 }
 const metadata = await Promise.allSettled(models.map(readRunMetadata));
@@ -165,7 +178,8 @@ async function syncExactRuns(upToDate = new Set()) {
         const result = await worker("/api/forecast/ingest", { method: "POST", body: JSON.stringify({
           type: "model", id, run, spot_ids: spots.map(spot => spot.id), forecast
         }) });
-        if (result.ok && result.body.stored) saved++;
+        if (!result.ok) fail(id + ": Worker rejected exact run, HTTP " + result.status);
+        if (result.body.stored) saved++;
         log(id + ": exact run " + runTime + "Z " +
           (result.ok ? result.body.stored ? "stored" : result.body.reason : "rejected, HTTP " + result.status));
         if (result.ok) break;
@@ -180,7 +194,10 @@ async function syncExactRuns(upToDate = new Set()) {
 
 if (!due.length) {
   const saved = await syncExactRuns();
-  if (!saved && metadata.every(result => result.status === "rejected")) fail("Open-Meteo run metadata unavailable for every model");
+  if (!saved && metadata.every(result => result.status === "rejected")) {
+    if (metadata.every(result => result.reason?.transient)) handleProviderOutage("Open-Meteo run metadata temporarily unavailable for every model");
+    fail("Open-Meteo run metadata unavailable for every model");
+  }
   if (!DRY) await worker("/api/forecast/ingest", { method: "POST", body: JSON.stringify({ type: "heartbeat" }) });
   log(saved ? `Stored ${saved} exact model run(s).` : "No new model run among reachable metadata.");
   finish(0);
@@ -208,7 +225,7 @@ for (let attempt = 1; ; attempt++) {
 if (!response || response.status >= 500) {
   log(`Open-Meteo batch unavailable (${response?.status ?? "network error"}); trying exact model runs.`);
   const recovered = await syncExactRuns();
-  if (!recovered) fail("Forecast batch unavailable and no exact run could be stored");
+  if (!recovered) handleProviderOutage("Forecast batch unavailable and no exact run could be stored");
   log(`Stored ${recovered} exact model run(s).`);
   finish(0);
 }
