@@ -147,7 +147,7 @@ async function syncExactRuns(upToDate = new Set()) {
         latitude: spots.map(spot => spot.lat).join(","),
         longitude: spots.map(spot => spot.lon).join(","),
         hourly: FIELDS.join(","), models: id, run: runTime, wind_speed_unit: "kn",
-        timezone: "Europe/Amsterdam"
+        timezone: "Europe/Amsterdam", ...(id === "gfs_global" ? { forecast_days: "16" } : {})
       });
       try {
         const response = await fetch("https://single-runs-api.open-meteo.com/v1/forecast?" + query,
@@ -214,7 +214,7 @@ const params = new URLSearchParams({
   latitude: spots.map(spot => spot.lat).join(","),
   longitude: spots.map(spot => spot.lon).join(","),
   hourly: FIELDS.join(","), models: due.map(model => model.id).join(","), wind_speed_unit: "kn",
-  timezone: "Europe/Amsterdam", forecast_days: "7"
+  timezone: "Europe/Amsterdam", forecast_days: due.some(({ id }) => id === "gfs_global") ? "16" : "7"
 });
 let response;
 for (let attempt = 1; ; attempt++) {
