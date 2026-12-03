@@ -57,7 +57,7 @@ async function worker(path, init = {}) {
 }
 
 // ---------------------------------------------------------------- state
-let spots, models, runs = {}, blockedUntil = 0;
+let spots, models, runs = {}, blockedUntil = 0, shortAxes = [];
 if (DRY) {
   // Dry run needs nothing from the Worker except the public catalogue.
   const catalogue = await (await fetch(WORKER + "/spots.json", { signal: AbortSignal.timeout(30000) })).json().catch(() => null);
@@ -68,7 +68,7 @@ if (DRY) {
 } else {
   const state = await worker("/api/forecast/ingest");
   if (!state.ok) fail("Worker state request failed: HTTP " + state.status + " " + JSON.stringify(state.body));
-  ({ spots, models, runs, blocked_until: blockedUntil } = state.body);
+  ({ spots, models, runs, short_axes: shortAxes = [], blocked_until: blockedUntil } = state.body);
 }
 log(`Spots: ${spots.length} · models: ${models.length}`);
 
@@ -133,21 +133,25 @@ async function syncExactRuns(upToDate = new Set()) {
   if (DRY || env.OPEN_METEO_BASE) return 0;
   const hourMs = 3600000;
   let saved = 0;
-  for (const id of models) {
+  const orderedModels = [...models].sort((a,b)=>Number(b==="gfs_global")-Number(a==="gfs_global"));
+  for (const id of orderedModels) {
     const cycle = EXACT_RUN_CYCLES[id];
     if (!cycle || upToDate.has(id)) continue;
     const [interval, lag] = cycle;
     const expected = Math.floor((now - lag * hourMs) / (interval * hourMs)) * interval * 3600;
     const latest = Math.max(expected, due.find(model => model.id === id)?.run ?? 0);
     // A newer cycle can be missing while the previous one arrives late.
-    for (const run of [latest, latest - interval * 3600]) {
-      if (run <= (runs[id] ?? 0)) break;
+    const stored = runs[id] ?? 0;
+    const backfill = shortAxes.includes(id);
+    const targetRuns = [...new Set([latest, latest - interval * 3600, ...(backfill ? [stored] : [])])];
+    for (const run of targetRuns) {
+      if (run < stored || (run === stored && !backfill)) continue;
       const runTime = new Date(run * 1000).toISOString().slice(0, 16);
       const query = new URLSearchParams({
         latitude: spots.map(spot => spot.lat).join(","),
         longitude: spots.map(spot => spot.lon).join(","),
         hourly: FIELDS.join(","), models: id, run: runTime, wind_speed_unit: "kn",
-        timezone: "Europe/Amsterdam", ...(id === "gfs_global" ? { forecast_days: "16" } : {})
+        timezone: "Europe/Amsterdam", forecast_days: "16"
       });
       try {
         const response = await fetch("https://single-runs-api.open-meteo.com/v1/forecast?" + query,
@@ -214,7 +218,7 @@ const params = new URLSearchParams({
   latitude: spots.map(spot => spot.lat).join(","),
   longitude: spots.map(spot => spot.lon).join(","),
   hourly: FIELDS.join(","), models: due.map(model => model.id).join(","), wind_speed_unit: "kn",
-  timezone: "Europe/Amsterdam", forecast_days: due.some(({ id }) => id === "gfs_global") ? "16" : "7"
+  timezone: "Europe/Amsterdam", forecast_days: "16"
 });
 let response;
 for (let attempt = 1; ; attempt++) {
