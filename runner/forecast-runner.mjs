@@ -1,7 +1,6 @@
 // Wind2Plane forecast runner (GitHub Actions or any machine with Node >= 18).
 
 import { appendFileSync } from "node:fs";
-import { appendFileSync } from "node:fs";
 
 const env = process.env;
 const WORKER = (env.WORKER_URL ?? "").replace(/\/+$/, "");
