@@ -57,7 +57,7 @@ async function worker(path, init = {}) {
 }
 
 // ---------------------------------------------------------------- state
-let spots, models, runs = {}, blockedUntil = 0, shortAxes = [];
+let spots, models, runs = {}, blockedUntil = 0, shortAxes = [], repairModels = [];
 if (DRY) {
   // Dry run needs nothing from the Worker except the public catalogue.
   const catalogue = await (await fetch(WORKER + "/spots.json", { signal: AbortSignal.timeout(30000) })).json().catch(() => null);
@@ -68,7 +68,7 @@ if (DRY) {
 } else {
   const state = await worker("/api/forecast/ingest");
   if (!state.ok) fail("Worker state request failed: HTTP " + state.status + " " + JSON.stringify(state.body));
-  ({ spots, models, runs, short_axes: shortAxes = [], blocked_until: blockedUntil } = state.body);
+  ({ spots, models, runs, short_axes: shortAxes = [], repair_models: repairModels = [], blocked_until: blockedUntil } = state.body);
 }
 log(`Spots: ${spots.length} · models: ${models.length}`);
 
@@ -123,7 +123,7 @@ models.forEach((id, index) => {
   const run = meta.value?.last_run_initialisation_time, available = meta.value?.last_run_availability_time;
   if (!Number.isFinite(run) || !Number.isFinite(available)) { log(`${id}: run metadata unavailable (${meta.reason?.message ?? "invalid"})`); return; }
   const stored = runs[id] ?? 0;
-  const extendStoredRun = run === stored && ["ecmwf_ifs", "icon_eu"].includes(id) && shortAxes.includes(id);
+  const extendStoredRun = run === stored && (repairModels.includes(id) || (["ecmwf_ifs", "icon_eu"].includes(id) && shortAxes.includes(id)));
   const isDue = FORCE || ((run > stored || extendStoredRun) && available * 1000 + AVAILABILITY_MARGIN_MS <= now);
   log(`${id}: run ${new Date(run * 1000).toISOString()} · stored ${stored ? new Date(stored * 1000).toISOString() : "none"} · ${isDue ? "DUE" : run > stored ? "waiting for availability margin" : "up to date"}`);
   if (isDue) due.push({ id, run });
@@ -143,7 +143,7 @@ async function syncExactRuns(upToDate = new Set()) {
     const latest = Math.max(expected, due.find(model => model.id === id)?.run ?? 0);
     // A newer cycle can be missing while the previous one arrives late.
     const stored = runs[id] ?? 0;
-    const backfill = shortAxes.includes(id);
+    const backfill = shortAxes.includes(id) || repairModels.includes(id);
     const targetRuns = [...new Set([latest, latest - interval * 3600, ...(backfill ? [stored] : [])])];
     for (const run of targetRuns) {
       if (run < stored || (run === stored && !backfill)) continue;
