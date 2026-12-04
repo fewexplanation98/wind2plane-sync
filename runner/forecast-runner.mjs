@@ -123,7 +123,8 @@ models.forEach((id, index) => {
   const run = meta.value?.last_run_initialisation_time, available = meta.value?.last_run_availability_time;
   if (!Number.isFinite(run) || !Number.isFinite(available)) { log(`${id}: run metadata unavailable (${meta.reason?.message ?? "invalid"})`); return; }
   const stored = runs[id] ?? 0;
-  const isDue = FORCE || (run > stored && available * 1000 + AVAILABILITY_MARGIN_MS <= now);
+  const extendStoredRun = run === stored && ["ecmwf_ifs", "icon_eu"].includes(id) && shortAxes.includes(id);
+  const isDue = FORCE || ((run > stored || extendStoredRun) && available * 1000 + AVAILABILITY_MARGIN_MS <= now);
   log(`${id}: run ${new Date(run * 1000).toISOString()} · stored ${stored ? new Date(stored * 1000).toISOString() : "none"} · ${isDue ? "DUE" : run > stored ? "waiting for availability margin" : "up to date"}`);
   if (isDue) due.push({ id, run });
 });
