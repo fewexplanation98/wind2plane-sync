@@ -1,17 +1,6 @@
+
 #!/usr/bin/env node
 // Wind2Plane forecast runner (GitHub Actions or any machine with Node >= 18).
-//
-// Every execution: read the Worker's state, check the Open-Meteo run metadata
-// and, only if some model has a newer run, download those models in ONE batch
-// and push them to the Worker. A 429 is reported to the Worker, which stores
-// the cooldown, so the next execution (a fresh runner) still honours it.
-//
-// Environment:
-//   WORKER_URL              https://<your site>             (required)
-//   FORECAST_INGEST_TOKEN   shared secret, >= 32 chars       (required unless DRY_RUN)
-//   DRY_RUN=1               download but never write anywhere; needs no token
-//   FORCE_ALL=1             treat every model as due (use with DRY_RUN for the full-batch test)
-//   OPEN_METEO_BASE         default https://api.open-meteo.com
 
 import { appendFileSync } from "node:fs";
 
@@ -25,7 +14,17 @@ const RETRY_DELAY_MS = Number(env.RETRY_DELAY_MS ?? 8000);
 
 const FIELDS = ["wind_speed_10m", "wind_gusts_10m", "wind_direction_10m", "is_day"];
 const DEFAULT_MODELS = ["knmi_harmonie_arome_netherlands", "meteofrance_arome_france_hd", "icon_d2", "icon_eu", "ecmwf_ifs", "gfs_global"];
-const META_IDS = { icon_d2: "dwd_icon_d2", icon_eu: "dwd_icon_eu", gfs_global: "ncep_gfs013" };
+
+const META_IDS = {
+  icon_d2: "dwd_icon_d2",
+  icon_eu: "dwd_icon_eu",
+  gfs_global: "ncep_gfs025"
+};
+
+const API_IDS = {
+  gfs_global: "ncep_gfs025"
+};
+
 // UTC cycle spacing and estimated time before probing the exact-run archive.
 const EXACT_RUN_CYCLES = {
   knmi_harmonie_arome_netherlands: [1, 2.5],
@@ -35,41 +34,97 @@ const EXACT_RUN_CYCLES = {
   ecmwf_ifs: [6, 6],
   gfs_global: [6, 4]
 };
-const AVAILABILITY_MARGIN_MS = 10 * 60000;   // same margin the Worker used
+
+const AVAILABILITY_MARGIN_MS = 10 * 60000;
 
 const lines = [];
-const log = message => { console.log(message); lines.push(message); };
+const log = message => {
+  console.log(message);
+  lines.push(message);
+};
+
 const finish = code => {
-  if (env.GITHUB_STEP_SUMMARY) { try { appendFileSync(env.GITHUB_STEP_SUMMARY, "### Wind2Plane forecast sync\n\n```\n" + lines.join("\n") + "\n```\n"); } catch {} }
+  if (env.GITHUB_STEP_SUMMARY) {
+    try {
+      appendFileSync(
+        env.GITHUB_STEP_SUMMARY,
+        "### Wind2Plane forecast sync\n\n```\n" +
+        lines.join("\n") +
+        "\n```\n"
+      );
+    } catch {}
+  }
   process.exit(code);
 };
-const fail = message => { console.error("::error::" + message); lines.push("ERROR " + message); finish(1); };
+
+const fail = message => {
+  console.error("::error::" + message);
+  lines.push("ERROR " + message);
+  finish(1);
+};
+
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 if (!WORKER) fail("WORKER_URL is not set");
-if (!DRY && TOKEN.length < 32) fail("FORECAST_INGEST_TOKEN is missing or shorter than 32 characters");
+if (!DRY && TOKEN.length < 32)
+  fail("FORECAST_INGEST_TOKEN is missing or shorter than 32 characters");
 
 const auth = { authorization: "Bearer " + TOKEN };
+
 async function worker(path, init = {}) {
-  const response = await fetch(WORKER + path, { ...init, headers: { ...auth, "content-type": "application/json", ...init.headers }, signal: AbortSignal.timeout(30000) });
+  const response = await fetch(WORKER + path, {
+    ...init,
+    headers: {
+      ...auth,
+      "content-type": "application/json",
+      ...init.headers
+    },
+    signal: AbortSignal.timeout(30000)
+  });
+
   const body = await response.json().catch(() => null);
   return { status: response.status, ok: response.ok, body };
 }
 
 // ---------------------------------------------------------------- state
+
 let spots, models, runs = {}, blockedUntil = 0, shortAxes = [], repairModels = [];
+
 if (DRY) {
-  // Dry run needs nothing from the Worker except the public catalogue.
-  const catalogue = await (await fetch(WORKER + "/spots.json", { signal: AbortSignal.timeout(30000) })).json().catch(() => null);
-  if (!Array.isArray(catalogue?.spots)) fail("Cannot read " + WORKER + "/spots.json");
-  spots = catalogue.spots.map(spot => ({ id: spot.id, lat: spot.location.lat, lon: spot.location.lon }));
+  const catalogue = await (
+    await fetch(WORKER + "/spots.json", {
+      signal: AbortSignal.timeout(30000)
+    })
+  ).json().catch(() => null);
+
+  if (!Array.isArray(catalogue?.spots))
+    fail("Cannot read " + WORKER + "/spots.json");
+
+  spots = catalogue.spots.map(spot => ({
+    id: spot.id,
+    lat: spot.location.lat,
+    lon: spot.location.lon
+  }));
+
   models = DEFAULT_MODELS;
   log("DRY RUN: nothing is written to the Worker");
 } else {
   const state = await worker("/api/forecast/ingest");
-  if (!state.ok) fail("Worker state request failed: HTTP " + state.status + " " + JSON.stringify(state.body));
-  ({ spots, models, runs, short_axes: shortAxes = [], repair_models: repairModels = [], blocked_until: blockedUntil } = state.body);
+
+  if (!state.ok)
+    fail("Worker state request failed: HTTP " +
+      state.status + " " + JSON.stringify(state.body));
+
+  ({
+    spots,
+    models,
+    runs,
+    short_axes: shortAxes = [],
+    repair_models: repairModels = [],
+    blocked_until: blockedUntil
+  } = state.body);
 }
+
 log(`Spots: ${spots.length} · models: ${models.length}`);
 
 if (blockedUntil > Date.now() && !(DRY && FORCE)) {
@@ -78,213 +133,472 @@ if (blockedUntil > Date.now() && !(DRY && FORCE)) {
 }
 
 // ---------------------------------------------------------------- metadata
+
 const now = Date.now();
+
 function handleProviderOutage(message) {
   const missing = models.filter(id => !Number.isFinite(runs[id]));
+
   const delayed = models.filter(id => {
     const [cycleHours, lagHours] = EXACT_RUN_CYCLES[id];
-    return now - runs[id] * 1000 > (lagHours + 2 * cycleHours) * 3600000;
+    return now - runs[id] * 1000 >
+      (lagHours + 2 * cycleHours) * 3600000;
   });
+
   const overdue = delayed.filter(id => {
     const [cycleHours, lagHours] = EXACT_RUN_CYCLES[id];
-    return now - runs[id] * 1000 > (lagHours + 2 * cycleHours + 3) * 3600000;
+    return now - runs[id] * 1000 >
+      (lagHours + 2 * cycleHours + 3) * 3600000;
   });
+
   if (DRY || missing.length || delayed.length >= 2 || overdue.length) {
-    fail(message + " · missing or stale: " + [...missing, ...delayed].join(", "));
+    fail(message + " · missing or stale: " +
+      [...missing, ...delayed].join(", "));
   }
-  const detail = delayed.length ? " · delayed model: " + delayed.join(", ") : "";
-  log("WARNING " + message + detail + " · serving cached runs; next timer will retry.");
+
+  const detail = delayed.length
+    ? " · delayed model: " + delayed.join(", ")
+    : "";
+
+  log("WARNING " + message + detail +
+    " · serving cached runs; next timer will retry.");
+
   console.log("::warning::" + message + detail + "; serving cached runs");
   finish(0);
 }
+
 async function readRunMetadata(id) {
   const url = `${BASE}/data/${META_IDS[id] ?? id}/static/meta.json`;
-  const request = () => fetch(url, { cache: "no-store", signal: AbortSignal.timeout(15000) });
+
+  const request = () => fetch(url, {
+    cache: "no-store",
+    signal: AbortSignal.timeout(15000)
+  });
+
   let response = await request().catch(error => {
     log(`${id}: metadata request failed (${error.message}); retrying once`);
     return null;
   });
+
   if (!response || response.status >= 500) {
     if (response) {
       log(`${id}: metadata HTTP ${response.status}; retrying once`);
       await response.body?.cancel();
     }
+
     await sleep(Math.min(RETRY_DELAY_MS, 4000));
-    try { response = await request(); }
-    catch (error) { throw Object.assign(error, { transient: true }); }
+
+    try {
+      response = await request();
+    } catch (error) {
+      throw Object.assign(error, { transient: true });
+    }
   }
-  if (!response.ok) throw Object.assign(new Error("Metadata HTTP " + response.status), { transient: response.status >= 500 });
+
+  if (!response.ok)
+    throw Object.assign(
+      new Error("Metadata HTTP " + response.status),
+      { transient: response.status >= 500 }
+    );
+
   return response.json();
 }
+
 const metadata = await Promise.allSettled(models.map(readRunMetadata));
 const due = [];
+
 models.forEach((id, index) => {
   const meta = metadata[index];
-  const run = meta.value?.last_run_initialisation_time, available = meta.value?.last_run_availability_time;
-  if (!Number.isFinite(run) || !Number.isFinite(available)) { log(`${id}: run metadata unavailable (${meta.reason?.message ?? "invalid"})`); return; }
+  const run = meta.value?.last_run_initialisation_time;
+  const available = meta.value?.last_run_availability_time;
+
+  if (!Number.isFinite(run) || !Number.isFinite(available)) {
+    log(`${id}: run metadata unavailable (${meta.reason?.message ?? "invalid"})`);
+    return;
+  }
+
   const stored = runs[id] ?? 0;
-  const extendStoredRun = run === stored && (repairModels.includes(id) || (["ecmwf_ifs", "icon_eu"].includes(id) && shortAxes.includes(id)));
-  const isDue = FORCE || ((run > stored || extendStoredRun) && available * 1000 + AVAILABILITY_MARGIN_MS <= now);
+
+  const extendStoredRun = run === stored &&
+    (repairModels.includes(id) ||
+      (["ecmwf_ifs", "icon_eu"].includes(id) && shortAxes.includes(id)));
+
+  const isDue = FORCE ||
+    ((run > stored || extendStoredRun) &&
+      available * 1000 + AVAILABILITY_MARGIN_MS <= now);
+
   log(`${id}: run ${new Date(run * 1000).toISOString()} · stored ${stored ? new Date(stored * 1000).toISOString() : "none"} · ${isDue ? "DUE" : run > stored ? "waiting for availability margin" : "up to date"}`);
+
   if (isDue) due.push({ id, run });
 });
 
-// The forecast archive can have a run before the corresponding metadata advances.
+// ---------------------------------------------------------------- exact runs
+
 async function syncExactRuns(upToDate = new Set()) {
   if (DRY || env.OPEN_METEO_BASE) return 0;
+
   const hourMs = 3600000;
   let saved = 0;
-  const orderedModels = [...models].sort((a,b)=>Number(b==="gfs_global")-Number(a==="gfs_global"));
+
+  const orderedModels = [...models].sort(
+    (a, b) => Number(b === "gfs_global") - Number(a === "gfs_global")
+  );
+
   for (const id of orderedModels) {
     const cycle = EXACT_RUN_CYCLES[id];
     if (!cycle || upToDate.has(id)) continue;
+
     const [interval, lag] = cycle;
-    const expected = Math.floor((now - lag * hourMs) / (interval * hourMs)) * interval * 3600;
-    const latest = Math.max(expected, due.find(model => model.id === id)?.run ?? 0);
-    // A newer cycle can be missing while the previous one arrives late.
+
+    const expected = Math.floor(
+      (now - lag * hourMs) / (interval * hourMs)
+    ) * interval * 3600;
+
+    const latest = Math.max(
+      expected,
+      due.find(model => model.id === id)?.run ?? 0
+    );
+
     const stored = runs[id] ?? 0;
     const backfill = shortAxes.includes(id) || repairModels.includes(id);
-    const targetRuns = [...new Set([latest, latest - interval * 3600, ...(backfill ? [stored] : [])])];
+
+    const targetRuns = [...new Set([
+      latest,
+      latest - interval * 3600,
+      ...(backfill ? [stored] : [])
+    ])];
+
     for (const run of targetRuns) {
       if (run < stored || (run === stored && !backfill)) continue;
+
       const runTime = new Date(run * 1000).toISOString().slice(0, 16);
+
       const query = new URLSearchParams({
         latitude: spots.map(spot => spot.lat).join(","),
         longitude: spots.map(spot => spot.lon).join(","),
-        hourly: FIELDS.join(","), models: id, run: runTime, wind_speed_unit: "kn",
-        timezone: "Europe/Amsterdam", forecast_days: "16"
+        hourly: FIELDS.join(","),
+        models: API_IDS[id] ?? id,
+        run: runTime,
+        wind_speed_unit: "kn",
+        timezone: "Europe/Amsterdam",
+        forecast_days: "16"
       });
+
       try {
-        const response = await fetch("https://single-runs-api.open-meteo.com/v1/forecast?" + query,
-          { signal: AbortSignal.timeout(30000) });
+        const response = await fetch(
+          "https://single-runs-api.open-meteo.com/v1/forecast?" + query,
+          { signal: AbortSignal.timeout(30000) }
+        );
+
         if (response.status === 429) {
           const retryAfter = response.headers.get("retry-after");
-          const seconds = /^\d+$/.test(retryAfter ?? "") ? Number(retryAfter) :
-            retryAfter ? Math.max(0, Math.ceil((Date.parse(retryAfter) - Date.now()) / 1000)) : NaN;
-          const reason = (await response.json().catch(() => null))?.reason ?? "Single Runs API rate limit";
+
+          const seconds = /^\d+$/.test(retryAfter ?? "")
+            ? Number(retryAfter)
+            : retryAfter
+              ? Math.max(0, Math.ceil(
+                  (Date.parse(retryAfter) - Date.now()) / 1000
+                ))
+              : NaN;
+
+          const reason = (await response.json().catch(() => null))?.reason
+            ?? "Single Runs API rate limit";
+
           const reset = new Date();
           reset.setUTCHours(24, 1, 0, 0);
-          const fallback = /daily/i.test(reason) ? Math.ceil((reset.getTime() - Date.now()) / 1000) :
-            /hourly/i.test(reason) ? 3660 : 1800;
-          const result = await worker("/api/forecast/ingest", { method: "POST", body: JSON.stringify({
-            type: "rate_limit", retry_after_seconds: Number.isFinite(seconds) ? seconds : fallback, reason
-          }) });
-          if (!result.ok) fail("Worker could not persist the exact-run cooldown");
+
+          const fallback = /daily/i.test(reason)
+            ? Math.ceil((reset.getTime() - Date.now()) / 1000)
+            : /hourly/i.test(reason) ? 3660 : 1800;
+
+          const result = await worker("/api/forecast/ingest", {
+            method: "POST",
+            body: JSON.stringify({
+              type: "rate_limit",
+              retry_after_seconds: Number.isFinite(seconds)
+                ? seconds : fallback,
+              reason
+            })
+          });
+
+          if (!result.ok)
+            fail("Worker could not persist the exact-run cooldown");
+
           log(id + ": Single Runs API rate limited; cooldown saved");
           finish(0);
         }
+
         if (!response.ok) {
-          log(id + ": exact run " + runTime + "Z unavailable (HTTP " + response.status + ")");
+          log(id + ": exact run " + runTime +
+            "Z unavailable (HTTP " + response.status + ")");
+
           if (response.status === 400 || response.status === 404) continue;
           break;
         }
+
         const forecast = await response.json();
-        if (!Array.isArray(forecast) || forecast.length !== spots.length || !forecast.every(({ hourly }) =>
-          Array.isArray(hourly?.time) && hourly.time.length >= 24 &&
-          FIELDS.every(field => hourly[field]?.length === hourly.time.length) &&
-          ["wind_speed_10m", "wind_gusts_10m", "wind_direction_10m"].every(field => hourly[field].some(Number.isFinite)))) {
+
+        if (
+          !Array.isArray(forecast) ||
+          forecast.length !== spots.length ||
+          !forecast.every(({ hourly }) =>
+            Array.isArray(hourly?.time) &&
+            hourly.time.length >= 24 &&
+            FIELDS.every(field =>
+              hourly[field]?.length === hourly.time.length
+            ) &&
+            ["wind_speed_10m", "wind_gusts_10m", "wind_direction_10m"]
+              .every(field => hourly[field].some(Number.isFinite))
+          )
+        ) {
           log(id + ": exact run has incomplete forecast data");
           continue;
         }
-        const result = await worker("/api/forecast/ingest", { method: "POST", body: JSON.stringify({
-          type: "model", id, run, spot_ids: spots.map(spot => spot.id), forecast
-        }) });
-        if (!result.ok) fail(id + ": Worker rejected exact run, HTTP " + result.status);
+
+        const result = await worker("/api/forecast/ingest", {
+          method: "POST",
+          body: JSON.stringify({
+            type: "model",
+            id,
+            run,
+            spot_ids: spots.map(spot => spot.id),
+            forecast
+          })
+        });
+
+        if (!result.ok)
+          fail(id + ": Worker rejected exact run, HTTP " + result.status);
+
         if (result.body.stored) saved++;
+
         log(id + ": exact run " + runTime + "Z " +
-          (result.ok ? result.body.stored ? "stored" : result.body.reason : "rejected, HTTP " + result.status));
+          (result.ok
+            ? result.body.stored ? "stored" : result.body.reason
+            : "rejected, HTTP " + result.status));
+
         if (result.ok) break;
+
       } catch (error) {
         log(id + ": exact run check failed: " + error.message);
         break;
       }
     }
   }
+
   return saved;
 }
 
 if (!due.length) {
   const saved = await syncExactRuns();
+
   if (!saved && metadata.every(result => result.status === "rejected")) {
-    if (metadata.every(result => result.reason?.transient)) handleProviderOutage("Open-Meteo run metadata temporarily unavailable for every model");
+    if (metadata.every(result => result.reason?.transient))
+      handleProviderOutage(
+        "Open-Meteo run metadata temporarily unavailable for every model"
+      );
+
     fail("Open-Meteo run metadata unavailable for every model");
   }
-  if (!DRY) await worker("/api/forecast/ingest", { method: "POST", body: JSON.stringify({ type: "heartbeat" }) });
-  log(saved ? `Stored ${saved} exact model run(s).` : "No new model run among reachable metadata.");
+
+  if (!DRY)
+    await worker("/api/forecast/ingest", {
+      method: "POST",
+      body: JSON.stringify({ type: "heartbeat" })
+    });
+
+  log(saved
+    ? `Stored ${saved} exact model run(s).`
+    : "No new model run among reachable metadata.");
+
   finish(0);
 }
 
 // ---------------------------------------------------------------- batch
+
 const params = new URLSearchParams({
   latitude: spots.map(spot => spot.lat).join(","),
   longitude: spots.map(spot => spot.lon).join(","),
-  hourly: FIELDS.join(","), models: due.map(model => model.id).join(","), wind_speed_unit: "kn",
-  timezone: "Europe/Amsterdam", forecast_days: "16"
+  hourly: FIELDS.join(","),
+  models: due.map(model => API_IDS[model.id] ?? model.id).join(","),
+  wind_speed_unit: "kn",
+  timezone: "Europe/Amsterdam",
+  forecast_days: "16"
 });
+
 let response;
+
 for (let attempt = 1; ; attempt++) {
   try {
-    response = await fetch(`${BASE}/v1/forecast?${params}`, { signal: AbortSignal.timeout(60000) });
+    response = await fetch(`${BASE}/v1/forecast?${params}`, {
+      signal: AbortSignal.timeout(60000)
+    });
+
     if (response.status < 500 || attempt === 2) break;
+
     log(`Open-Meteo HTTP ${response.status}, retrying once`);
+
   } catch (error) {
-    if (attempt === 2) { log("Open-Meteo connection failed: " + error.message); break; }
+    if (attempt === 2) {
+      log("Open-Meteo connection failed: " + error.message);
+      break;
+    }
+
     log("Open-Meteo connection failed, retrying once");
   }
+
   await sleep(RETRY_DELAY_MS);
 }
+
 if (!response || response.status >= 500) {
   log(`Open-Meteo batch unavailable (${response?.status ?? "network error"}); trying exact model runs.`);
+
   const recovered = await syncExactRuns();
-  if (!recovered) handleProviderOutage("Forecast batch unavailable and no exact run could be stored");
+
+  if (!recovered)
+    handleProviderOutage(
+      "Forecast batch unavailable and no exact run could be stored"
+    );
+
   log(`Stored ${recovered} exact model run(s).`);
   finish(0);
 }
-const quota = Object.fromEntries(["cost", "limit", "remaining", "window", "reset"].map(name => [name, response.headers.get("x-ratelimit-" + name)]));
+
+const quota = Object.fromEntries(
+  ["cost", "limit", "remaining", "window", "reset"].map(name => [
+    name,
+    response.headers.get("x-ratelimit-" + name)
+  ])
+);
+
 log(`Open-Meteo HTTP ${response.status} · ${due.length} models · ${spots.length} spots · quota ${JSON.stringify(quota)}`);
 
 if (response.status === 429) {
-  // Never retried. Persist the cooldown in the Worker so the next runner honours it.
   const error = await response.json().catch(() => null);
   const reason = typeof error?.reason === "string" ? error.reason : "";
   const header = response.headers.get("retry-after");
-  let seconds = header && /^\d+$/.test(header) ? Number(header) : header ? Math.ceil((Date.parse(header) - Date.now()) / 1000) : NaN;
+
+  let seconds = header && /^\d+$/.test(header)
+    ? Number(header)
+    : header
+      ? Math.ceil((Date.parse(header) - Date.now()) / 1000)
+      : NaN;
+
   if (!Number.isFinite(seconds) || seconds < 0) {
     const date = new Date();
-    seconds = /daily/i.test(reason) ? Math.ceil((Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1, 0, 1) - date.getTime()) / 1000)
-      : /hourly/i.test(reason) ? 3660 : /minut/i.test(reason) ? 120 : 1800;
+
+    seconds = /daily/i.test(reason)
+      ? Math.ceil((
+          Date.UTC(
+            date.getUTCFullYear(),
+            date.getUTCMonth(),
+            date.getUTCDate() + 1,
+            0, 1
+          ) - date.getTime()
+        ) / 1000)
+      : /hourly/i.test(reason) ? 3660
+      : /minut/i.test(reason) ? 120
+      : 1800;
   }
+
   log(`429 from Open-Meteo: ${reason || "no reason given"} · waiting ${Math.round(seconds / 60)} min`);
+
   console.log(`::warning::Open-Meteo 429 (${reason}); cooldown ${Math.round(seconds / 60)} min`);
-  if (!DRY) await worker("/api/forecast/ingest", { method: "POST", body: JSON.stringify({ type: "rate_limit", retry_after_seconds: seconds, reason }) });
-  finish(0);   // not a failure of the job: the Worker keeps serving the last good data
+
+  if (!DRY)
+    await worker("/api/forecast/ingest", {
+      method: "POST",
+      body: JSON.stringify({
+        type: "rate_limit",
+        retry_after_seconds: seconds,
+        reason
+      })
+    });
+
+  finish(0);
 }
-if (!response.ok) fail("Open-Meteo HTTP " + response.status);
+
+if (!response.ok)
+  fail("Open-Meteo HTTP " + response.status);
 
 const payload = await response.json();
 const locations = Array.isArray(payload) ? payload : [payload];
-if (locations.length !== spots.length) fail(`Incomplete location forecast: ${locations.length}/${spots.length}`);
+
+if (locations.length !== spots.length)
+  fail(`Incomplete location forecast: ${locations.length}/${spots.length}`);
 
 // ---------------------------------------------------------------- split and push
+
 let failures = 0, stored = 0;
 const handled = new Set();
+
 for (const model of due) {
-  const suffix = due.length > 1 ? "_" + model.id : "";
-  const forecast = locations.map(({ hourly, hourly_units, ...location }) => ({
-    ...location,
-    hourly: { time: hourly?.time, ...Object.fromEntries(FIELDS.map(field => [field, hourly?.[field + suffix]])) },
-    hourly_units: { time: hourly_units?.time, ...Object.fromEntries(FIELDS.map(field => [field, hourly_units?.[field + suffix]])) }
-  }));
-  if (!forecast.every(({ hourly }) => Array.isArray(hourly.time) && hourly.time.length > 0 && FIELDS.every(field => hourly[field]?.length === hourly.time.length))) {
-    log(`${model.id}: incomplete model forecast, skipped`); failures++; continue;
+  const suffix = due.length > 1
+    ? "_" + (API_IDS[model.id] ?? model.id)
+    : "";
+
+  const forecast = locations.map(
+    ({ hourly, hourly_units, ...location }) => ({
+      ...location,
+      hourly: {
+        time: hourly?.time,
+        ...Object.fromEntries(
+          FIELDS.map(field => [field, hourly?.[field + suffix]])
+        )
+      },
+      hourly_units: {
+        time: hourly_units?.time,
+        ...Object.fromEntries(
+          FIELDS.map(field => [field, hourly_units?.[field + suffix]])
+        )
+      }
+    })
+  );
+
+  if (!forecast.every(({ hourly }) =>
+    Array.isArray(hourly.time) &&
+    hourly.time.length > 0 &&
+    FIELDS.every(field =>
+      hourly[field]?.length === hourly.time.length
+    )
+  )) {
+    log(`${model.id}: incomplete model forecast, skipped`);
+    failures++;
+    continue;
   }
-  if (DRY) { log(`${model.id}: ${forecast.length} locations, ${forecast[0].hourly.time.length} hours (dry run, not sent)`); continue; }
-  const result = await worker("/api/forecast/ingest", { method: "POST", body: JSON.stringify({ type: "model", id: model.id, run: model.run, spot_ids: spots.map(spot => spot.id), forecast }) });
-  if (!result.ok) { log(`${model.id}: Worker rejected the data, HTTP ${result.status} ${JSON.stringify(result.body)}`); failures++; continue; }
+
+  if (DRY) {
+    log(`${model.id}: ${forecast.length} locations, ${forecast[0].hourly.time.length} hours (dry run, not sent)`);
+    continue;
+  }
+
+  const result = await worker("/api/forecast/ingest", {
+    method: "POST",
+    body: JSON.stringify({
+      type: "model",
+      id: model.id,
+      run: model.run,
+      spot_ids: spots.map(spot => spot.id),
+      forecast
+    })
+  });
+
+  if (!result.ok) {
+    log(`${model.id}: Worker rejected the data, HTTP ${result.status} ${JSON.stringify(result.body)}`);
+    failures++;
+    continue;
+  }
+
   log(`${model.id}: ${result.body.stored ? "stored" : "not stored (" + result.body.reason + ")"}`);
+
   handled.add(model.id);
+
   if (result.body.stored) stored++;
 }
+
 stored += await syncExactRuns(handled);
-log(DRY ? "Dry run complete." : `Done: ${stored} stored, ${failures} failed.`);
+
+log(DRY
+  ? "Dry run complete."
+  : `Done: ${stored} stored, ${failures} failed.`);
+
 finish(failures ? 1 : 0);
