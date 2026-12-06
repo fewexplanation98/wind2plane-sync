@@ -317,13 +317,24 @@ async function syncGfs(run) {
     const response = await fetch("https://single-runs-api.open-meteo.com/v1/forecast?" + query, {
       signal: AbortSignal.timeout(25000)
     });
-    if (!response.ok) throw new Error(models + " HTTP " + response.status);
+    if (!response.ok) {
+      if (response.status === 429) {
+        exactLimited = true;
+        const header = response.headers.get("retry-after");
+        exactReason = (await response.json().catch(() => null))?.reason ?? exactReason;
+        const reset = new Date(); reset.setUTCHours(24, 1, 0, 0);
+        const seconds = /^\d+$/.test(header ?? "") ? Number(header) : header ? Math.ceil((Date.parse(header) - Date.now()) / 1000) : NaN;
+        exactRetrySeconds = Number.isFinite(seconds) && seconds > 0 ? seconds : /daily/i.test(exactReason) ? Math.ceil((reset.getTime() - Date.now()) / 1000) : /hourly/i.test(exactReason) ? 3660 : 1800;
+      }
+      throw new Error(models + " HTTP " + response.status);
+    }
     const rows = await response.json();
     if (!Array.isArray(rows) || rows.length !== spots.length) throw new Error("GFS catalogue mismatch");
     return rows;
   }
 
-  const [wind, alternate] = await Promise.all([exact("ncep_gfs013"), exact("ncep_gfs025")]);
+  const wind = await exact("ncep_gfs013");
+  const alternate = await exact("ncep_gfs025");
   const utc = new Date(run * 1000).toISOString();
   const cycle = utc.slice(11, 13);
   const root = `https://noaa-gfs-bdp-pds.s3.amazonaws.com/gfs.${utc.slice(0, 10).replaceAll("-", "")}/${cycle}/atmos/gfs.t${cycle}z.pgrb2.0p25.f`;
@@ -406,6 +417,9 @@ const gfsMeta = metadata[models.indexOf("gfs_global")]?.value;
 const gfsStored = runs.gfs_global ?? 0;
 const gfsRun = Math.max(gfsStored, gfsMeta?.last_run_initialisation_time ?? 0);
 let gfsSaved = 0;
+let exactLimited = false;
+let exactRetrySeconds = 1800;
+let exactReason = "Single Runs API rate limit";
 if (gfsRun && (FORCE || gfsRun > gfsStored || repairModels.includes("gfs_global"))) {
   for (const candidate of new Set([gfsRun, gfsStored])) {
     if (!candidate || (candidate === gfsStored && !FORCE && !repairModels.includes("gfs_global"))) continue;
@@ -414,6 +428,7 @@ if (gfsRun && (FORCE || gfsRun > gfsStored || repairModels.includes("gfs_global"
       break;
     } catch (error) {
       log("WARNING gfs_global: " + error.message);
+      if (exactLimited) break;
     }
   }
 }
@@ -422,6 +437,12 @@ if (gfsRun && (FORCE || gfsRun > gfsStored || repairModels.includes("gfs_global"
 
 async function syncExactRuns(upToDate = new Set()) {
   if (DRY || env.OPEN_METEO_BASE) return 0;
+  if (exactLimited) {
+    const result = await worker("/api/forecast/ingest", {method:"POST",body:JSON.stringify({type:"rate_limit",retry_after_seconds:exactRetrySeconds,reason:exactReason})});
+    if (!result.ok) fail("Worker could not persist GFS cooldown");
+    log("Single Runs cooldown saved after GFS 429");
+    return 0;
+  }
 
   const hourMs = 3600000;
   let saved = 0;
@@ -440,22 +461,20 @@ async function syncExactRuns(upToDate = new Set()) {
       (now - lag * hourMs) / (interval * hourMs)
     ) * interval * 3600;
 
-    const latest = Math.max(
-      expected,
-      due.find(model => model.id === id)?.run ?? 0
-    );
+    const latest = metadata[models.indexOf(id)]?.value?.last_run_initialisation_time ?? 0;
 
     const stored = runs[id] ?? 0;
     const backfill = shortAxes.includes(id) || repairModels.includes(id);
 
     const targetRuns = [...new Set([
-      latest,
-      latest - interval * 3600,
-      ...(backfill ? [stored] : [])
+      ...(latest > 0 ? [latest] : []),
+      ...(backfill && stored > 0 ? [stored] : [])
     ])];
 
     for (const run of targetRuns) {
       if (run < stored || (run === stored && !backfill)) continue;
+      const available = metadata[models.indexOf(id)]?.value?.last_run_availability_time;
+      if (run > stored && (!Number.isFinite(available) || available * 1000 + AVAILABILITY_MARGIN_MS > now)) continue;
 
       const runTime = new Date(run * 1000).toISOString().slice(0, 16);
 
@@ -511,7 +530,7 @@ async function syncExactRuns(upToDate = new Set()) {
             fail("Worker could not persist the exact-run cooldown");
 
           log(id + ": Single Runs API rate limited; cooldown saved");
-          finish(0);
+          return saved;
         }
 
         if (!response.ok) {
