@@ -82,7 +82,7 @@ async function worker(path, init = {}) {
 
 // ---------------------------------------------------------------- state
 
-let spots, models, runs = {}, blockedUntil = 0, shortAxes = [], repairModels = [];
+let spots, models, runs = {}, blockedUntil = 0, batchBlockedUntil = 0, exactBlockedUntil = 0, shortAxes = [], repairModels = [], cooldowns;
 
 if (DRY) {
   const catalogue = await (
@@ -115,14 +115,19 @@ if (DRY) {
     runs,
     short_axes: shortAxes = [],
     repair_models: repairModels = [],
-    blocked_until: blockedUntil
+    blocked_until: blockedUntil,
+    cooldowns
   } = state.body);
+  batchBlockedUntil = cooldowns?.standard ?? blockedUntil;
+  exactBlockedUntil = cooldowns?.single_runs ?? blockedUntil;
 }
 
 log(`Spots: ${spots.length} · models: ${models.length}`);
 
-if (blockedUntil > Date.now() && !(DRY && FORCE)) {
-  log(`Cooldown active until ${new Date(blockedUntil).toISOString()}; no request to Open-Meteo.`);
+const standardPaused = batchBlockedUntil > Date.now();
+const exactPaused = exactBlockedUntil > Date.now();
+if (standardPaused && exactPaused) {
+  log('Both Open-Meteo endpoints are in cooldown.');
   finish(0);
 }
 
@@ -322,6 +327,7 @@ async function syncGfs(run) {
         exactLimited = true;
         const header = response.headers.get("retry-after");
         exactReason = (await response.json().catch(() => null))?.reason ?? exactReason;
+        log(`${models} Single Runs 429 · Retry-After ${header ?? "missing"} · ${String(exactReason).slice(0, 180)}`);
         const reset = new Date(); reset.setUTCHours(24, 1, 0, 0);
         const seconds = /^\d+$/.test(header ?? "") ? Number(header) : header ? Math.ceil((Date.parse(header) - Date.now()) / 1000) : NaN;
         exactRetrySeconds = Number.isFinite(seconds) && seconds > 0 ? seconds : /daily/i.test(exactReason) ? Math.ceil((reset.getTime() - Date.now()) / 1000) : /hourly/i.test(exactReason) ? 3660 : 1800;
@@ -420,7 +426,7 @@ let gfsSaved = 0;
 let exactLimited = false;
 let exactRetrySeconds = 1800;
 let exactReason = "Single Runs API rate limit";
-if (gfsRun && (FORCE || gfsRun > gfsStored || repairModels.includes("gfs_global"))) {
+if (!exactPaused && gfsRun && (FORCE || gfsRun > gfsStored || repairModels.includes("gfs_global"))) {
   for (const candidate of new Set([gfsRun, gfsStored])) {
     if (!candidate || (candidate === gfsStored && !FORCE && !repairModels.includes("gfs_global"))) continue;
     try {
@@ -433,16 +439,25 @@ if (gfsRun && (FORCE || gfsRun > gfsStored || repairModels.includes("gfs_global"
   }
 }
 
+if (exactLimited && !DRY) {
+  const result = await worker("/api/forecast/ingest", {
+    method: "POST",
+    body: JSON.stringify({
+      type: "rate_limit",
+      channel: "single_runs",
+      retry_after_seconds: exactRetrySeconds,
+      reason: exactReason
+    })
+  });
+  if (!result.ok) fail("Worker could not persist GFS cooldown");
+  log("Single Runs cooldown saved after GFS 429");
+}
+
 // ---------------------------------------------------------------- exact runs
 
 async function syncExactRuns(upToDate = new Set()) {
-  if (DRY || env.OPEN_METEO_BASE) return 0;
-  if (exactLimited) {
-    const result = await worker("/api/forecast/ingest", {method:"POST",body:JSON.stringify({type:"rate_limit",retry_after_seconds:exactRetrySeconds,reason:exactReason})});
-    if (!result.ok) fail("Worker could not persist GFS cooldown");
-    log("Single Runs cooldown saved after GFS 429");
-    return 0;
-  }
+  if (DRY || env.OPEN_METEO_BASE || exactPaused) return 0;
+  if (exactLimited) return 0;
 
   const hourMs = 3600000;
   let saved = 0;
@@ -520,6 +535,7 @@ async function syncExactRuns(upToDate = new Set()) {
             method: "POST",
             body: JSON.stringify({
               type: "rate_limit",
+              channel: "single_runs",
               retry_after_seconds: Number.isFinite(seconds)
                 ? seconds : fallback,
               reason
@@ -529,7 +545,7 @@ async function syncExactRuns(upToDate = new Set()) {
           if (!result.ok)
             fail("Worker could not persist the exact-run cooldown");
 
-          log(id + ": Single Runs API rate limited; cooldown saved");
+          log(`${id} Single Runs 429 · Retry-After ${retryAfter ?? "missing"} · ${String(reason).slice(0, 180)} · cooldown saved`);
           return saved;
         }
 
@@ -593,7 +609,8 @@ async function syncExactRuns(upToDate = new Set()) {
   return saved;
 }
 
-if (!due.length) {
+if (standardPaused || !due.length) {
+  if (standardPaused) log('Standard API cooldown active; checking Single Runs independently.');
   const saved = gfsSaved + await syncExactRuns();
 
   if (!saved && metadata.every(result => result.status === "rejected")) {
@@ -714,11 +731,13 @@ if (response.status === 429) {
       method: "POST",
       body: JSON.stringify({
         type: "rate_limit",
+        channel: "standard",
         retry_after_seconds: seconds,
         reason
       })
     });
 
+  await syncExactRuns();
   finish(0);
 }
 
