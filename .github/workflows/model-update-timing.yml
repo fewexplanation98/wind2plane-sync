@@ -16,6 +16,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Record metadata timing
+        env:
+          WORKER_URL: ${{ secrets.WIND2PLANE_URL }}
+          FORECAST_INGEST_TOKEN: ${{ secrets.FORECAST_INGEST_TOKEN }}
         run: |
           if [ "$(date -u +%Y%m%d)" -gt "20261214" ]; then
             echo "Seven-day study ended; no API calls."
