@@ -1,0 +1,32 @@
+name: Model forecast timing monitor (7 day study)
+on:
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: model-timing-monitor
+  cancel-in-progress: false
+jobs:
+  sample:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule != '' 
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record metadata timing
+        run: |
+          if [ "$(date -u +%Y%m%d)" -gt "20261214" ]; then
+            echo "Seven-day study ended; no API calls."
+            exit 0
+          fi
+          node diagnostics/model-update-timing.mjs
+      - name: Archive time-stamped sample
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forecast-timing-${{ github.run_id }}
+          path: monitoring-results/
+          retention-days: 30
+          if-no-files-found: ignore
