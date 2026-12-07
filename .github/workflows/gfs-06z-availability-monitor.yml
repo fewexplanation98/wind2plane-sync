@@ -1,0 +1,18 @@
+name: GFS 06Z availability monitor (temporary)
+on:
+  schedule:
+    - cron: '*/20 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: gfs-06z-availability-monitor
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check GFS 0.13 vs 0.25 (read-only; expires Dec 7 21Z)
+        run: node diagnostics/gfs-06z-availability-monitor.mjs
