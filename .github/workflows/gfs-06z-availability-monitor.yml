@@ -1,7 +1,7 @@
 name: GFS 06Z availability monitor (temporary)
 on:
   schedule:
-    - cron: '*/20 * * * *'
+    - cron: '*/30 * * * *'
   workflow_dispatch:
 permissions:
   contents: read
