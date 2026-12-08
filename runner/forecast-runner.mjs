@@ -205,6 +205,7 @@ async function readRunMetadata(id) {
 
 const metadata = await Promise.allSettled(models.map(readRunMetadata));
 const due = [];
+let gfsDue = false;
 
 models.forEach((id, index) => {
   const meta = metadata[index];
@@ -228,7 +229,8 @@ models.forEach((id, index) => {
 
   log(`${id}: run ${new Date(run * 1000).toISOString()} · stored ${stored ? new Date(stored * 1000).toISOString() : "none"} · ${isDue ? "DUE" : run > stored ? "waiting for availability margin" : "up to date"}`);
 
-  if (isDue && id !== "gfs_global") due.push({ id, run });
+  if (id === "gfs_global") gfsDue = isDue;
+  else if (isDue) due.push({ id, run });
 });
 
 // NOAA GFS 0.25° gust records, GRIB2 template 5.3, no bitmap or missing values.
@@ -438,7 +440,7 @@ async function syncGfs(run) {
 // GFS uses exact-run requests in both the normal and recovery paths.
 const gfsMeta = metadata[models.indexOf("gfs_global")]?.value;
 const gfsStored = runs.gfs_global ?? 0;
-const gfsRun = Math.max(gfsStored, gfsMeta?.last_run_initialisation_time ?? 0);
+const gfsRun = gfsDue ? Math.max(gfsStored, gfsMeta.last_run_initialisation_time) : gfsStored;
 let gfsSaved = 0;
 let exactLimited = false;
 let exactRetrySeconds = 1800;
