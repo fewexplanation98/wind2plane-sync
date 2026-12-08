@@ -316,9 +316,16 @@ async function syncGfs(run) {
     hourly: FIELDS.join(","), timezone: "GMT", forecast_days: "16", wind_speed_unit: "kn",
     run: new Date(run * 1000).toISOString().slice(0, 16)
   });
-  async function exact(models) {
+  async function exact(models, fields, probe = false) {
     const query = new URLSearchParams(shape);
     query.set("models", models);
+    query.set("hourly", fields.join(","));
+    if (probe) {
+      query.set("latitude", spots[0].lat);
+      query.set("longitude", spots[0].lon);
+      query.set("forecast_days", "1");
+    }
+    log(`gfs_global: ${models} ${probe ? "readiness probe" : "full download"} · ${fields.join(",")}`);
     const response = await fetch("https://single-runs-api.open-meteo.com/v1/forecast?" + query, {
       signal: AbortSignal.timeout(25000)
     });
@@ -335,12 +342,22 @@ async function syncGfs(run) {
       throw new Error(models + " HTTP " + response.status);
     }
     const rows = await response.json();
+    if (probe) {
+      const hourly = (Array.isArray(rows) ? rows[0] : rows)?.hourly;
+      if (!fields.every(field => hourly?.[field]?.some(Number.isFinite))) {
+        throw new Error(models + " exact run has no data yet");
+      }
+      return;
+    }
     if (!Array.isArray(rows) || rows.length !== spots.length) throw new Error("GFS catalogue mismatch");
     return rows;
   }
 
-  const wind = await exact("ncep_gfs013");
-  const alternate = await exact("ncep_gfs025");
+  // Probe the gust grid first, since it can lag behind the 0.13° grid.
+  await exact("ncep_gfs025", ["wind_gusts_10m"], true);
+  await exact("ncep_gfs013", ["wind_speed_10m", "wind_direction_10m"], true);
+  const alternate = await exact("ncep_gfs025", ["wind_gusts_10m"]);
+  const wind = await exact("ncep_gfs013", ["wind_speed_10m", "wind_direction_10m", "is_day"]);
   const utc = new Date(run * 1000).toISOString();
   const cycle = utc.slice(11, 13);
   const root = `https://noaa-gfs-bdp-pds.s3.amazonaws.com/gfs.${utc.slice(0, 10).replaceAll("-", "")}/${cycle}/atmos/gfs.t${cycle}z.pgrb2.0p25.f`;
