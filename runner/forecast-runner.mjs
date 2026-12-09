@@ -332,16 +332,18 @@ async function syncGfs(run) {
       signal: AbortSignal.timeout(25000)
     });
     if (!response.ok) {
+      const payload = await response.json().catch(() => null);
+      const reason = typeof payload?.reason === "string" ? payload.reason.replace(/\s+/g, " ").trim().slice(0, 240) : "";
       if (response.status === 429) {
         exactLimited = true;
         const header = response.headers.get("retry-after");
-        exactReason = (await response.json().catch(() => null))?.reason ?? exactReason;
+        exactReason = reason || exactReason;
         log(`${models} Single Runs 429 · Retry-After ${header ?? "missing"} · ${String(exactReason).slice(0, 180)}`);
         const reset = new Date(); reset.setUTCHours(24, 1, 0, 0);
         const seconds = /^\d+$/.test(header ?? "") ? Number(header) : header ? Math.ceil((Date.parse(header) - Date.now()) / 1000) : NaN;
         exactRetrySeconds = Number.isFinite(seconds) && seconds > 0 ? seconds : /daily/i.test(exactReason) ? Math.ceil((reset.getTime() - Date.now()) / 1000) : /hourly/i.test(exactReason) ? 3660 : 1800;
       }
-      throw new Error(models + " HTTP " + response.status);
+      throw new Error(`${models} ${probe ? "probe" : "download"} HTTP ${response.status} · ${reason || "provider reason unavailable"}`);
     }
     const rows = await response.json();
     if (probe) {
