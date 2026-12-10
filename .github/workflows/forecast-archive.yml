@@ -1,0 +1,28 @@
+name: Wind2Plane CSV archive
+
+on:
+  schedule:
+    - cron: '0 22 * * *'
+      timezone: Europe/Amsterdam
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: forecast-archive
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: node archive/export.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wind2plane-forecast-${{ github.run_id }}
+          path: forecast-export/*.csv
+          if-no-files-found: error
+          retention-days: 90

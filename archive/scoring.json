@@ -1,0 +1,516 @@
+{
+  "schema_version": "5.0",
+  "updated": "2026-11-20",
+  "purpose": "User-specific planing/freestyle scoring for a 108 L setup. Mean wind and gust are a joint desirability signal, not a mean-wind base plus gust bonus. Score each model-hour independently before window and ensemble aggregation.",
+  "wind_opportunity_surface": {
+    "status": "user_approved_continuous_candidate_d",
+    "method": "continuous parametric function with smooth Gaussian calibration terms",
+    "score_range": [
+      0,
+      100
+    ],
+    "meaning": "How worthwhile the forecast hour is for the user's planing/freestyle session; it is not percentage of time planing.",
+    "light_wind_ramp": {
+      "amplitude": 32,
+      "mean_scale_kn": 5,
+      "gust_scale_kn": 8,
+      "formula": "32 * (1-exp(-mean_kn/5)) * (1-exp(-gust_kn/8))",
+      "combination": "maximum of this ramp and the primary calibrated surface",
+      "purpose": "Keep sub-planing conditions continuous and distinguish 4/8 from 6/11 without granting points from direction. The primary calibrated surface remains authoritative once it is higher."
+    },
+    "formula": {
+      "definitions": {
+        "sigmoid(x)": "1 / (1 + exp(-x))",
+        "softplus(x,k)": "k * ln(1 + exp(x/k))",
+        "power": "sigmoid((gust_kn - g50) / kg)",
+        "completeness": "sigmoid((mean_kn - m50) / km)",
+        "gust_retention": "sigmoid((gust_kn-r50) / kr)",
+        "mean_plateau_gate": "sigmoid((mean_kn-pm50) / pkm)",
+        "joint_retention": "gust_retention * mean_plateau_gate",
+        "base": "100 * power * (joint_retention + (1-joint_retention) * completeness)",
+        "calibration": "sum(amplitude * exp(-0.5*((mean_kn-center_mean)/sigma_mean)^2 -0.5*((gust_kn-center_gust)/sigma_gust)^2))",
+        "gust_penalty": "pg * softplus(gust_kn-38, 2.5)",
+        "mean_penalty": "pm * softplus(mean_kn-30, 3.0)",
+        "score": "clamp(base + calibration - gust_penalty - mean_penalty, 0, 100)"
+      },
+      "parameters": {
+        "g50": 19.4045,
+        "kg": 1.5571,
+        "m50": 6.9807,
+        "km": 3.3369,
+        "rmin": 0.0,
+        "rmax": 1.0,
+        "r50": 28.7784,
+        "kr": 1.2,
+        "pm50": 17.5,
+        "pkm": 1.5,
+        "pg": 1.1651,
+        "pm": 1.4692
+      },
+      "smooth_calibration_terms": [
+        {
+          "center_mean": 6,
+          "center_gust": 20,
+          "sigma_mean": 1.2,
+          "sigma_gust": 1.8,
+          "amplitude": -3.4
+        },
+        {
+          "center_mean": 9,
+          "center_gust": 20,
+          "sigma_mean": 1.2,
+          "sigma_gust": 1.6,
+          "amplitude": 1.8
+        },
+        {
+          "center_mean": 10,
+          "center_gust": 22,
+          "sigma_mean": 1.2,
+          "sigma_gust": 1.4,
+          "amplitude": 5.0
+        },
+        {
+          "center_mean": 9,
+          "center_gust": 24,
+          "sigma_mean": 1.3,
+          "sigma_gust": 1.4,
+          "amplitude": -2.0
+        },
+        {
+          "center_mean": 12,
+          "center_gust": 25,
+          "sigma_mean": 1.5,
+          "sigma_gust": 1.5,
+          "amplitude": -2.8
+        },
+        {
+          "center_mean": 15,
+          "center_gust": 23,
+          "sigma_mean": 1.6,
+          "sigma_gust": 1.5,
+          "amplitude": -5.0
+        },
+        {
+          "center_mean": 18,
+          "center_gust": 25,
+          "sigma_mean": 1.4,
+          "sigma_gust": 1.5,
+          "amplitude": 0.2
+        },
+        {
+          "center_mean": 7,
+          "center_gust": 24,
+          "sigma_mean": 1.0,
+          "sigma_gust": 1.3,
+          "amplitude": 3.2
+        },
+        {
+          "center_mean": 10,
+          "center_gust": 25,
+          "sigma_mean": 1.1,
+          "sigma_gust": 1.3,
+          "amplitude": 3.5
+        },
+        {
+          "center_mean": 15.5,
+          "center_gust": 29.5,
+          "sigma_mean": 1.5,
+          "sigma_gust": 2.0,
+          "amplitude": 1.3
+        },
+        {
+          "center_mean": 20,
+          "center_gust": 27,
+          "sigma_mean": 1.0,
+          "sigma_gust": 1.5,
+          "amplitude": 0.7
+        },
+        {
+          "center_mean": 20.5,
+          "center_gust": 28,
+          "sigma_mean": 2.4,
+          "sigma_gust": 3.0,
+          "amplitude": 2.0
+        },
+        {
+          "center_mean": 10,
+          "center_gust": 22,
+          "sigma_mean": 1.1,
+          "sigma_gust": 1.25,
+          "amplitude": -2
+        },
+        {
+          "center_mean": 15,
+          "center_gust": 26,
+          "sigma_mean": 2,
+          "sigma_gust": 2,
+          "amplitude": -5
+        },
+        {
+          "center_mean": 18,
+          "center_gust": 25,
+          "sigma_mean": 1.65,
+          "sigma_gust": 1.55,
+          "amplitude": -5
+        },
+        {
+          "center_mean": 18,
+          "center_gust": 28,
+          "sigma_mean": 1,
+          "sigma_gust": 1,
+          "amplitude": -1.6
+        },
+        {
+          "center_mean": 20,
+          "center_gust": 27,
+          "sigma_mean": 1.35,
+          "sigma_gust": 1.2,
+          "amplitude": 3
+        }
+      ]
+    },
+    "rules": [
+      "Mean wind supplies continuity/completeness and gust supplies planing power; score their interaction jointly.",
+      "Do not compute a standalone mean score and then add a gust bonus.",
+      "Do not round inputs to a lookup cell. Evaluate the continuous function at the actual mean and gust values.",
+      "If gust is below mean, treat the pair as invalid/anomalous input rather than assigning a normal score.",
+      "Low mean wind must retain meaningful value when gusts are strong enough to create real planing opportunities; there is no hard threshold at 10 kn.",
+      "Do not penalize gust-minus-mean as a separate numeric factor; gustiness remains descriptive.",
+      "Near-perfect scores require both sustained wind and gust: the full plateau begins around 20 kn mean and 27 kn gust.",
+      "Apply only gradual penalties above roughly 38 kn gust and 30 kn sustained mean."
+    ],
+    "approved_anchor_examples": [
+      {
+        "mean_kn": 6,
+        "gust_kn": 20,
+        "score": 22
+      },
+      {
+        "mean_kn": 8,
+        "gust_kn": 20,
+        "score": 34
+      },
+      {
+        "mean_kn": 9,
+        "gust_kn": 20,
+        "score": 40
+      },
+      {
+        "mean_kn": 7,
+        "gust_kn": 24,
+        "score": 50
+      },
+      {
+        "mean_kn": 9,
+        "gust_kn": 24,
+        "score": 60
+      },
+      {
+        "mean_kn": 10,
+        "gust_kn": 22,
+        "score": 65
+      },
+      {
+        "mean_kn": 10,
+        "gust_kn": 25,
+        "score": 71
+      },
+      {
+        "mean_kn": 12,
+        "gust_kn": 20,
+        "score": 49
+      },
+      {
+        "mean_kn": 12,
+        "gust_kn": 25,
+        "score": 77
+      },
+      {
+        "mean_kn": 15,
+        "gust_kn": 23,
+        "score": 78
+      },
+      {
+        "mean_kn": 18,
+        "gust_kn": 25,
+        "score": 95
+      },
+      {
+        "mean_kn": 18,
+        "gust_kn": 28,
+        "score": 97
+      },
+      {
+        "mean_kn": 20,
+        "gust_kn": 25,
+        "score": 97
+      },
+      {
+        "mean_kn": 20,
+        "gust_kn": 27,
+        "score": 100
+      },
+      {
+        "mean_kn": 20,
+        "gust_kn": 28,
+        "score": 100
+      },
+      {
+        "mean_kn": 20,
+        "gust_kn": 30,
+        "score": 100
+      },
+      {
+        "mean_kn": 22,
+        "gust_kn": 28,
+        "score": 100
+      },
+      {
+        "mean_kn": 23,
+        "gust_kn": 28,
+        "score": 100
+      },
+      {
+        "mean_kn": 23,
+        "gust_kn": 30,
+        "score": 100
+      },
+      {
+        "mean_kn": 20,
+        "gust_kn": 40,
+        "score": 96
+      },
+      {
+        "mean_kn": 20,
+        "gust_kn": 45,
+        "score": 92
+      },
+      {
+        "mean_kn": 30,
+        "gust_kn": 40,
+        "score": 92
+      },
+      {
+        "mean_kn": 35,
+        "gust_kn": 45,
+        "score": 83
+      },
+      {
+        "mean_kn": 40,
+        "gust_kn": 50,
+        "score": 73
+      }
+    ],
+    "anchor_tolerance_points": 3,
+    "ordering_constraints": [
+      "7/24 is worth about 50 and must be materially above the former overly harsh result.",
+      "9/24 is about 60; 10/22 is already a useful combination at about 65.",
+      "10/25 and 12/25 remain valuable without jumping too quickly to 90.",
+      "18/25 is about 95, 18/28 about 97 and 20/25 about 97; the 100-point plateau begins around 20/27.",
+      "23/28 and 23/30 remain top-tier 100-point wind before direction and duration.",
+      "20/40 remains very good; high-wind penalties are progressive, not a cliff."
+    ],
+    "high_wind_guardrails": {
+      "sustained_mean_soft_penalty_starts_kn": 30,
+      "extreme_gust_soft_penalty_starts_kn": 38,
+      "rule": "Preserve the broad sweet spot, then reduce desirability gradually. Strong conditions must remain far above marginal light-wind cases."
+    }
+  },
+  "gustiness": {
+    "dimension": "session_quality_description_with_small_adjustment",
+    "separate_from_confidence": true,
+    "display_fields": [
+      "gust_minus_mean_kn",
+      "plain_language_label"
+    ],
+    "derivation": {
+      "gust_minus_mean_kn": "max(0, wind_gust_10m_kn - wind_speed_10m_kn)",
+      "relative_delta": "(gust - mean) / mean when mean > 0"
+    },
+    "bands": [
+      {
+        "label": "stable",
+        "max_relative_delta": 0.35,
+        "additional_penalty": 0
+      },
+      {
+        "label": "variable",
+        "max_relative_delta": 0.60,
+        "additional_penalty": 0
+      },
+      {
+        "label": "gusty",
+        "max_relative_delta": 1.0,
+        "additional_penalty": 0
+      },
+      {
+        "label": "very_gusty",
+        "additional_penalty": 0
+      }
+    ],
+    "rule": "The 2D wind surface already prices mean/gust interaction. Classify the displayed model or ensemble window from its aggregate mean and gust, never from the worst isolated model-hour. Gustiness remains descriptive, with no second numeric deduction."
+  },
+  "direction_adjustment": {
+    "valid_sectors": {
+      "excellent": 0,
+      "good": 2,
+      "usable": 8,
+      "conditional": 8,
+      "poor": 20
+    },
+    "window_score_ceiling_after_duration_bonus": {
+      "excellent": 100,
+      "good": 95,
+      "usable": 85,
+      "conditional": 85
+    },
+    "outside_sector": {
+      "multiplier": 0.15,
+      "score_cap": 15,
+      "duration_bonus": false
+    },
+    "unsafe": {
+      "score": 0,
+      "duration_bonus": false
+    },
+    "rule": "Wind opportunity is calculated first and starts at zero when wind is zero. Direction never creates a minimum score: valid sectors only subtract configured points. After the persistence bonus, cap each model window by the least favorable valid direction class present: Excellent 100, Good 95, Usable/Conditional 85. Outside is a hard gate: multiply by 0.15, cap at 15 and add no duration bonus. Unsafe scores zero. Apply per model-hour before ensemble aggregation."
+  },
+  "direction_curve": {
+    "compass_points": 16,
+    "points": [
+      "N",
+      "NNE",
+      "NE",
+      "ENE",
+      "E",
+      "ESE",
+      "SE",
+      "SSE",
+      "S",
+      "SSW",
+      "SW",
+      "WSW",
+      "W",
+      "WNW",
+      "NW",
+      "NNW"
+    ],
+    "rule": "Use stored 16-point values/anchors and continuous transitions between adjacent anchors. Never let an intermediate direction fall to Outside merely because only neighboring anchors were explicitly named. Do not interpolate across an explicitly blocked/avoid sector."
+  },
+  "unlisted_direction_policy": {
+    "classification": "outside_sector",
+    "multiplier": 0.15
+  },
+  "window_rule": "First reject hours/windows violating access or daylight. Evaluate continuous 2-5h windows on comparable covered model-hours. Score each model-hour with the joint mean/gust surface, tiny gustiness adjustment and its own direction. Aggregate across hours without allowing one isolated spike to dominate. An hour is fully useful for persistence when its wind-opportunity score before direction adjustment is at least 60 and its direction is valid. When every hour is fully useful, apply a modest persistence bonus of 0/+1/+2/+3 for 2/3/4/5 hours, then apply the direction ceiling. Then aggregate comparable model window scores.",
+  "ensemble_policy": {
+    "baseline_weights": {
+      "knmi_harmonie_arome_netherlands": 1.4,
+      "meteofrance_arome_france_hd": 1.2,
+      "icon_d2": 1.2,
+      "icon_eu": 1.05,
+      "ecmwf_ifs": 1.0,
+      "gfs_global": 1.0
+    },
+    "aggregation": "normalized weighted arithmetic mean of comparable per-model window scores using only complete available members",
+    "missing_model_policy": "A missing or incomplete model contributes neither score nor denominator weight; normalize over complete members in the common candidate window.",
+    "outlier_policy": "Do not trim, winsorize or replace eligible model scores. All eligible models remain visible and continue to determine spread and confidence. Confidence remains unweighted and separate from session quality.",
+    "never_average_raw_direction_before_scoring": true
+  },
+  "planing_threshold": {
+    "field": "pure_session_quality_score",
+    "operator": ">",
+    "score": 60,
+    "travel_independent": true
+  },
+  "confidence": {
+    "separate_from_score": true,
+    "inputs": [
+      "mean_wind_spread",
+      "gust_spread",
+      "score_spread",
+      "direction_compatibility_disagreement",
+      "best_window_timing_disagreement",
+      "model_count",
+      "coverage_completeness",
+      "forecast_horizon"
+    ],
+    "labels": [
+      "High",
+      "Medium",
+      "Low"
+    ],
+    "thresholds": {
+      "wind_spread_kn": {
+        "high_max": 2,
+        "medium_max": 4
+      },
+      "gust_spread_kn": {
+        "high_max": 4,
+        "medium_max": 7
+      },
+      "direction_central_range_degrees": {
+        "high_max": 22.5,
+        "medium_max": 45
+      },
+      "complete_models": {
+        "high_min": 4,
+        "medium_min": 3
+      }
+    },
+    "note": "Agreement is not calibrated probability. Gustiness is session quality and must not be cited as confidence unless it creates actual cross-model disagreement."
+  },
+  "score_kpi": {
+    "confidence_separate": true,
+    "pure_session_quality_preserved": true,
+    "labels": [
+      {
+        "label": "GO",
+        "min_score": 75
+      },
+      {
+        "label": "MAYBE",
+        "min_score": 55
+      },
+      {
+        "label": "MARGINAL",
+        "min_score": 35
+      },
+      {
+        "label": "SKIP",
+        "min_score": 0
+      }
+    ],
+    "status": "provisional_thresholds_for_accessibility_and_detail_only"
+  },
+  "travel_adjustment": {
+    "applies_to": "recommendation_score_only",
+    "pure_session_quality_unchanged": true,
+    "confidence_unchanged": true,
+    "bands": [
+      {
+        "max_minutes": 30,
+        "penalty_points": 0
+      },
+      {
+        "min_minutes_exclusive": 30,
+        "max_minutes": 45,
+        "penalty_points": 3
+      },
+      {
+        "min_minutes_exclusive": 45,
+        "penalty_points": 5
+      }
+    ],
+    "formula": "recommendation_score = clamp(pure_session_quality_score - travel_penalty_points, 0, 100)"
+  },
+  "freestyle_suitability": {
+    "separate_dimension": true,
+    "levels": [
+      "excellent",
+      "good",
+      "fair",
+      "poor"
+    ],
+    "rule": "Use as a modest preference/tiebreaker, not as a substitute for wind/direction."
+  }
+}
