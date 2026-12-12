@@ -40,4 +40,6 @@ jobs:
           FORECAST_INGEST_TOKEN: ${{ secrets.FORECAST_INGEST_TOKEN }}
           DRY_RUN: ${{ inputs.dry_run }}
           FORCE_ALL: ${{ inputs.force_all }}
+          OM_PROXY_URL: ${{ secrets.OM_PROXY_URL }}
+          OM_PROXY_KEY: ${{ secrets.OM_PROXY_KEY }}
         run: node runner/forecast-runner.mjs

@@ -59,6 +59,29 @@ const fail = message => {
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+// Send Open-Meteo calls through our own Cloudflare Worker (own quota instead of
+// the shared GitHub runner IP) and log the quota left after each call.
+const PROXY = env.OM_PROXY_URL ?? "";
+const directFetch = globalThis.fetch;
+globalThis.fetch = async (input, init = {}) => {
+  const url = new URL(String(input));
+  if (!url.hostname.endsWith("open-meteo.com")) return directFetch(input, init);
+  let response;
+  if (PROXY) {
+    const headers = new Headers(init.headers);
+    headers.set("x-proxy-key", env.OM_PROXY_KEY ?? "");
+    response = await directFetch(PROXY + "?u=" + encodeURIComponent(url.href), { ...init, headers });
+  } else {
+    response = await directFetch(input, init);
+  }
+  const cost = response.headers.get("x-ratelimit-cost");
+  const left = response.headers.get("x-ratelimit-remaining");
+  if (cost || left) {
+    log(`quota ${PROXY ? "relay" : "direct"}: cost ${cost ?? "?"} · left ${left ?? "?"} of ${response.headers.get("x-ratelimit-limit") ?? "?"}`);
+  }
+  return response;
+};
+
 if (!WORKER) fail("WORKER_URL is not set");
 if (!DRY && TOKEN.length < 32)
   fail("FORECAST_INGEST_TOKEN is missing or shorter than 32 characters");
