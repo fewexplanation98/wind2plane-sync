@@ -86,7 +86,10 @@ if (!WORKER) fail("WORKER_URL is not set");
 if (!DRY && TOKEN.length < 32)
   fail("FORECAST_INGEST_TOKEN is missing or shorter than 32 characters");
 
-const auth = { authorization: "Bearer " + TOKEN };
+const auth = {
+  authorization: "Bearer " + TOKEN,
+  "x-forecast-transport": PROXY ? "relay" : "direct"
+};
 
 async function worker(path, init = {}) {
   const response = await fetch(WORKER + path, {
