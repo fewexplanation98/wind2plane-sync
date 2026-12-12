@@ -16,7 +16,7 @@ const DEFAULT_MODELS = ["knmi_harmonie_arome_netherlands", "meteofrance_arome_fr
 const META_IDS = {
   icon_d2: "dwd_icon_d2",
   icon_eu: "dwd_icon_eu",
-  gfs_global: "ncep_gfs025"
+  gfs_global: "ncep_gfs013"
 };
 
 // UTC cycle spacing and estimated time before probing the exact-run archive.
@@ -233,60 +233,202 @@ models.forEach((id, index) => {
   else if (isDue) due.push({ id, run });
 });
 
+// NOAA GFS 0.25° gust records, GRIB2 template 5.3, no bitmap or missing values.
+function decodeGustGrid(buffer) {
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  if (view.getUint32(0) !== 0x47524942 || bytes[7] !== 2 || view.getBigUint64(8) !== BigInt(bytes.length)) {
+    throw new Error('Invalid GRIB2 record');
+  }
+  const section = {};
+  for (let offset = 16; offset < bytes.length - 4;) {
+    const size = view.getUint32(offset);
+    if (size < 5 || size > bytes.length - 4 - offset) throw new Error('Invalid GRIB2 section');
+    section[bytes[offset + 4]] = offset;
+    offset += size;
+  }
+  const grid = section[3], product = section[4], packing = section[5];
+  const count = view.getUint32(packing + 5);
+  if (!grid || !product || !packing || !section[6] || !section[7] ||
+      view.getUint16(grid + 12) !== 0 || view.getUint32(grid + 30) !== 1440 ||
+      view.getUint32(grid + 34) !== 721 || bytes[grid + 71] !== 0 ||
+      count !== 1440 * 721 || bytes[product + 9] !== 2 || bytes[product + 10] !== 22 ||
+      view.getUint16(packing + 9) !== 3 || bytes[section[6] + 5] !== 255 ||
+      bytes[packing + 22] !== 0 || bytes[packing + 47] !== 2) {
+    throw new Error('Unsupported NOAA gust grid or packing');
+  }
+  const groupCount = view.getUint32(packing + 31);
+  if (!groupCount || groupCount > count) throw new Error('Invalid NOAA group count');
+  const reference = view.getFloat32(packing + 11);
+  const signed16 = offset => {
+    const n = view.getUint16(offset);
+    return n & 0x8000 ? -(n & 0x7fff) : n;
+  };
+  const binary = 2 ** signed16(packing + 15);
+  const decimal = 10 ** -signed16(packing + 17);
+  const extraBytes = bytes[packing + 48];
+  let bit = (section[7] + 5) * 8;
+  function read(width) {
+    if (width > 32 || bit + width > (bytes.length - 4) * 8) throw new Error('Invalid NOAA bit field');
+    let result = 0;
+    while (width) {
+      const shift = bit % 8, take = Math.min(width, 8 - shift);
+      result = result * 2 ** take + ((bytes[bit >> 3] >> (8 - shift - take)) & ((1 << take) - 1));
+      bit += take;
+      width -= take;
+    }
+    return result;
+  }
+  const first = read(extraBytes * 8), second = read(extraBytes * 8);
+  const minimumRaw = read(extraBytes * 8), sign = 2 ** (extraBytes * 8 - 1);
+  const minimum = minimumRaw >= sign ? sign - minimumRaw : minimumRaw;
+  const align = () => { bit = Math.ceil(bit / 8) * 8; };
+  const refs = Array.from({length: groupCount}, () => read(bytes[packing + 19]));
+  align();
+  const widths = Array.from({length: groupCount}, () => bytes[packing + 35] + read(bytes[packing + 36]));
+  align();
+  const lengths = Array.from({length: groupCount}, () =>
+    view.getUint32(packing + 37) + bytes[packing + 41] * read(bytes[packing + 46]));
+  lengths[groupCount - 1] = view.getUint32(packing + 42);
+  align();
+  const values = new Float32Array(count);
+  let index = 0, prev = first, prior = first;
+  for (let group = 0; group < groupCount; group++) {
+    for (let position = 0; position < lengths[group]; position++) {
+      if (index >= count) throw new Error('NOAA grid has too many values');
+      const delta = refs[group] + read(widths[group]) + minimum;
+      const value = index === 0 ? first : index === 1 ? second : delta + 2 * prev - prior;
+      values[index++] = (reference + binary * value) * decimal;
+      prior = prev;
+      prev = value;
+    }
+  }
+  if (index !== count) throw new Error('Incomplete NOAA grid');
+  return (lat, lon) => {
+    const row = Math.round((90 - lat) * 4);
+    const column = (Math.round(lon * 4) % 1440 + 1440) % 1440;
+    return values[row * 1440 + column] * 1.943844492;
+  };
+}
+
 async function syncGfs(run) {
-  const query = new URLSearchParams({
+  const shape = new URLSearchParams({
     latitude: spots.map(spot => spot.lat).join(","),
     longitude: spots.map(spot => spot.lon).join(","),
-    hourly: FIELDS.join(","),
-    models: META_IDS.gfs_global,
-    timezone: "Europe/Amsterdam",
-    forecast_days: "16",
-    wind_speed_unit: "kn",
+    hourly: FIELDS.join(","), timezone: "GMT", forecast_days: "16", wind_speed_unit: "kn",
     run: new Date(run * 1000).toISOString().slice(0, 16)
   });
-  const response = await fetch("https://single-runs-api.open-meteo.com/v1/forecast?" + query, {
-    signal: AbortSignal.timeout(60000)
-  });
-  if (!response.ok) {
-    const payload = await response.json().catch(() => null);
-    const reason = typeof payload?.reason === "string" ? payload.reason.slice(0, 240) : "";
-    if (response.status === 429) {
-      exactLimited = true;
-      exactReason = reason || exactReason;
-      const header = response.headers.get("retry-after");
-      const seconds = /^\d+$/.test(header ?? "") ? Number(header)
-        : header ? Math.ceil((Date.parse(header) - Date.now()) / 1000) : NaN;
-      const reset = new Date();
-      reset.setUTCHours(24, 1, 0, 0);
-      exactRetrySeconds = Number.isFinite(seconds) && seconds >= 0 ? seconds
-        : /daily/i.test(exactReason) ? Math.ceil((reset.getTime() - Date.now()) / 1000)
-        : /hourly/i.test(exactReason) ? 3660 : 1800;
+  async function exact(models, fields, probe = false) {
+    const query = new URLSearchParams(shape);
+    query.set("models", models);
+    query.set("hourly", fields.join(","));
+    if (probe) {
+      query.set("latitude", spots[0].lat);
+      query.set("longitude", spots[0].lon);
+      query.set("forecast_days", "1");
     }
-    throw new Error(`GFS 0.25° download HTTP ${response.status} · ${reason || "provider reason unavailable"}`);
+    log(`gfs_global: ${models} ${probe ? "readiness probe" : "full download"} · ${fields.join(",")}`);
+    const response = await fetch("https://single-runs-api.open-meteo.com/v1/forecast?" + query, {
+      signal: AbortSignal.timeout(25000)
+    });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null);
+      const reason = typeof payload?.reason === "string" ? payload.reason.replace(/\s+/g, " ").trim().slice(0, 240) : "";
+      if (response.status === 429) {
+        exactLimited = true;
+        const header = response.headers.get("retry-after");
+        exactReason = reason || exactReason;
+        log(`${models} Single Runs 429 · Retry-After ${header ?? "missing"} · ${String(exactReason).slice(0, 180)}`);
+        const reset = new Date(); reset.setUTCHours(24, 1, 0, 0);
+        const seconds = /^\d+$/.test(header ?? "") ? Number(header) : header ? Math.ceil((Date.parse(header) - Date.now()) / 1000) : NaN;
+        exactRetrySeconds = Number.isFinite(seconds) && seconds > 0 ? seconds : /daily/i.test(exactReason) ? Math.ceil((reset.getTime() - Date.now()) / 1000) : /hourly/i.test(exactReason) ? 3660 : 1800;
+      }
+      throw new Error(`${models} ${probe ? "probe" : "download"} HTTP ${response.status} · ${reason || "provider reason unavailable"}`);
+    }
+    const rows = await response.json();
+    if (probe) {
+      const hourly = (Array.isArray(rows) ? rows[0] : rows)?.hourly;
+      if (!fields.every(field => hourly?.[field]?.some(Number.isFinite))) {
+        throw new Error(models + " exact run has no data yet");
+      }
+      return;
+    }
+    if (!Array.isArray(rows) || rows.length !== spots.length) throw new Error("GFS catalogue mismatch");
+    return rows;
   }
 
-  const payload = await response.json();
-  const rows = Array.isArray(payload) ? payload : [payload];
-  if (rows.length !== spots.length) throw new Error("GFS catalogue mismatch");
-  const forecast = rows.map((row, i) => {
-    const {hourly} = row;
-    const times = hourly?.time;
-    if (!Array.isArray(times) || !FIELDS.every(field => hourly[field]?.length === times.length)) {
-      throw new Error("Incomplete GFS fields for " + spots[i].id);
+  // Probe the gust grid first, since it can lag behind the 0.13° grid.
+  await exact("ncep_gfs025", ["wind_gusts_10m"], true);
+  await exact("ncep_gfs013", ["wind_speed_10m", "wind_direction_10m"], true);
+  const alternate = await exact("ncep_gfs025", ["wind_gusts_10m"]);
+  const wind = await exact("ncep_gfs013", ["wind_speed_10m", "wind_direction_10m", "is_day"]);
+  const utc = new Date(run * 1000).toISOString();
+  const cycle = utc.slice(11, 13);
+  const root = `https://noaa-gfs-bdp-pds.s3.amazonaws.com/gfs.${utc.slice(0, 10).replaceAll("-", "")}/${cycle}/atmos/gfs.t${cycle}z.pgrb2.0p25.f`;
+  const times = wind[0].hourly.time;
+  if (!wind.every(({hourly}, i) => hourly.time.length === times.length &&
+    hourly.time.every((time, j) => time === times[j]) &&
+    ["wind_speed_10m", "wind_direction_10m", "is_day"].every(field => hourly[field]?.length === times.length) &&
+    alternate[i].hourly.wind_gusts_10m?.length === alternate[i].hourly.time.length)) {
+    throw new Error("Incomplete or unaligned GFS fields");
+  }
+  const native = new Map();
+  const nativeTimes = times.map(time => ({time, lead:(Date.parse(time + "Z") / 1000 - run) / 3600}))
+    .filter(({lead}) => Number.isInteger(lead) && lead >= 0 && lead <= 384 && (lead <= 120 || lead % 3 === 0));
+  const deadline = AbortSignal.timeout(95000);
+  let cursor = 0;
+  await Promise.all(Array.from({length:16}, async () => {
+    while (!deadline.aborted && cursor < nativeTimes.length) {
+      const {lead,time} = nativeTimes[cursor++];
+      try {
+        const url = root + String(lead).padStart(3, "0");
+        const signal = AbortSignal.any([deadline, AbortSignal.timeout(7000)]);
+        const index = await fetch(url + ".idx", {signal});
+        if (!index.ok) continue;
+        const lines = (await index.text()).trim().split("\n");
+        const record = lines.findIndex(line => line.includes(":GUST:surface:"));
+        if (record < 0 || !lines[record + 1]) continue;
+        const start = Number(lines[record].split(":")[1]);
+        const end = Number(lines[record + 1].split(":")[1]) - 1;
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start || end - start > 2500000) continue;
+        const response = await fetch(url, {headers:{Range:`bytes=${start}-${end}`},signal});
+        if (response.status !== 206) continue;
+        const grid = decodeGustGrid(await response.arrayBuffer());
+        native.set(time, spots.map(({lat,lon}) => Number(grid(lat,lon).toFixed(2))));
+      } catch {
+        // The aligned Open-Meteo sample remains available if a NOAA record fails.
+      }
     }
-    const covered = times.filter((_, j) => FIELDS.every(field => Number.isFinite(hourly[field][j])));
-    const span = Date.parse(covered.at(-1) + "Z") - Date.parse(covered[0] + "Z");
-    if (covered.length < 330 || span < 14 * 86400000) {
-      throw new Error("Insufficient GFS coverage for " + spots[i].id);
-    }
-    return {
-      ...row,
-      gfs_sources_version: 1,
-      gust_source: hourly.wind_gusts_10m.map(gust => Number.isFinite(gust) ? 2 : 0)
-    };
+  }));
+  const localClock = new Intl.DateTimeFormat("sv-SE", {
+    timeZone:"Europe/Amsterdam", year:"numeric", month:"2-digit", day:"2-digit",
+    hour:"2-digit", minute:"2-digit", hourCycle:"h23"
   });
-
-  log(`gfs_global: 0.25° · ${forecast.length} spots · ${forecast[0].hourly.time.length} hours`);
+  let anomalies = 0, noaa = 0, fallback = 0;
+  const forecast = wind.map((row, i) => {
+    const {hourly} = row;
+    const other = alternate[i].hourly;
+    const gustByTime = new Map(other.time.map((time,j) => [time,other.wind_gusts_10m[j]]));
+    const gust_source = [];
+    const wind_gusts_10m = times.map((time,j) => {
+      const mean = hourly.wind_speed_10m[j];
+      const primary = native.get(time)?.[i];
+      const backup = gustByTime.get(time);
+      if (Number.isFinite(primary) && primary >= mean) { noaa++; gust_source.push(1); return primary; }
+      if (Number.isFinite(backup) && backup >= mean) { fallback++; gust_source.push(2); return backup; }
+      const gust = Number.isFinite(primary) ? primary : backup;
+      if (Number.isFinite(gust) && Number.isFinite(mean) && gust < mean) anomalies++;
+      gust_source.push(Number.isFinite(primary) ? 1 : Number.isFinite(backup) ? 2 : 0);
+      return Number.isFinite(gust) ? gust : null;
+    });
+    const covered = times.filter((_,j) => [hourly.wind_speed_10m[j],hourly.wind_direction_10m[j],wind_gusts_10m[j]].every(Number.isFinite));
+    const span = Date.parse(covered.at(-1) + "Z") - Date.parse(covered[0] + "Z");
+    if (covered.length < 330 || span < 14 * 86400000) throw new Error("Insufficient GFS coverage for " + spots[i].id);
+    return {...row, gfs_sources_version:1, gust_source, hourly:{...hourly,wind_gusts_10m,
+      time:times.map(time => localClock.format(new Date(time + "Z")).replace(" ","T"))
+    }};
+  });
+  log(`gfs_global: ${forecast.length} spots · NOAA ${noaa} · Open-Meteo ${fallback} · anomalous ${anomalies}`);
   if (DRY) return 0;
   const result = await worker("/api/forecast/ingest", {method:"POST",body:JSON.stringify({
     type:"model",id:"gfs_global",run,spot_ids:spots.map(spot=>spot.id),forecast
@@ -295,6 +437,7 @@ async function syncGfs(run) {
   log("gfs_global: " + (result.body.stored ? "stored" : result.body.reason));
   return Number(result.body.stored);
 }
+
 
 // GFS uses exact-run requests in both the normal and recovery paths.
 const gfsMeta = metadata[models.indexOf("gfs_global")]?.value;
@@ -337,16 +480,27 @@ async function syncExactRuns(upToDate = new Set()) {
   if (DRY || env.OPEN_METEO_BASE || exactPaused) return 0;
   if (exactLimited) return 0;
 
+  const hourMs = 3600000;
   let saved = 0;
 
-  for (const id of models) {
-    if (id === "gfs_global" || upToDate.has(id)) continue;
+  const orderedModels = [...models].sort(
+    (a, b) => Number(b === "gfs_global") - Number(a === "gfs_global")
+  );
+
+  for (const id of orderedModels) {
+    const cycle = EXACT_RUN_CYCLES[id];
+    if (id === "gfs_global" || !cycle || upToDate.has(id)) continue;
+
+    const [interval, lag] = cycle;
+
+    const expected = Math.floor(
+      (now - lag * hourMs) / (interval * hourMs)
+    ) * interval * 3600;
 
     const latest = metadata[models.indexOf(id)]?.value?.last_run_initialisation_time ?? 0;
 
     const stored = runs[id] ?? 0;
-    const backfill = repairModels.includes(id) ||
-      (["ecmwf_ifs", "icon_eu"].includes(id) && shortAxes.includes(id));
+    const backfill = shortAxes.includes(id) || repairModels.includes(id);
 
     const targetRuns = [...new Set([
       ...(latest > 0 ? [latest] : []),
