@@ -147,6 +147,10 @@ if (DRY) {
 
 log(`Spots: ${spots.length} · models: ${models.length}`);
 
+// The Single Runs pause saved on 12 Dec belongs to the old shared runner IP.
+// Ignore it now that calls go through our relay; expires by itself.
+if (PROXY && exactBlockedUntil <= Date.parse("2026-12-13T00:05:00Z")) exactBlockedUntil = 0;
+
 const standardPaused = batchBlockedUntil > Date.now();
 const exactPaused = exactBlockedUntil > Date.now();
 for (const [channel, until] of [["Standard", batchBlockedUntil], ["Single Runs", exactBlockedUntil]]) {
@@ -481,7 +485,10 @@ let exactLimited = false;
 let exactRetrySeconds = 1800;
 let exactReason = "Single Runs API rate limit";
 if (!exactPaused && gfsRun && (FORCE || gfsRun > gfsStored || repairModels.includes("gfs_global"))) {
-  for (const candidate of new Set([gfsRun, gfsStored])) {
+  // If the newest cycle is not complete yet, fall back to the previous ones
+  // instead of staying on an old stored run.
+  const newer = [gfsRun, gfsRun - 21600, gfsRun - 43200].filter(run => run > gfsStored);
+  for (const candidate of new Set([...newer, gfsStored])) {
     if (!candidate || (candidate === gfsStored && !FORCE && !repairModels.includes("gfs_global"))) continue;
     try {
       gfsSaved = await syncGfs(candidate);
