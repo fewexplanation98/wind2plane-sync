@@ -206,7 +206,15 @@ async function readRunMetadata(id) {
   return response.json();
 }
 
-const metadata = await Promise.allSettled(models.map(readRunMetadata));
+// The free API queues concurrent requests from the same IP.
+const metadata = [];
+for (const id of models) {
+  try {
+    metadata.push({ status: "fulfilled", value: await readRunMetadata(id) });
+  } catch (reason) {
+    metadata.push({ status: "rejected", reason });
+  }
+}
 const due = [];
 let gfsDue = false;
 
@@ -344,7 +352,7 @@ async function syncGfs(run) {
         log(`${models} Single Runs 429 · Retry-After ${header ?? "missing"} · ${String(exactReason).slice(0, 180)}`);
         const reset = new Date(); reset.setUTCHours(24, 1, 0, 0);
         const seconds = /^\d+$/.test(header ?? "") ? Number(header) : header ? Math.ceil((Date.parse(header) - Date.now()) / 1000) : NaN;
-        exactRetrySeconds = Number.isFinite(seconds) && seconds > 0 ? seconds : /daily/i.test(exactReason) ? Math.ceil((reset.getTime() - Date.now()) / 1000) : /hourly/i.test(exactReason) ? 3660 : 1800;
+        exactRetrySeconds = Number.isFinite(seconds) && seconds > 0 ? seconds : /daily/i.test(exactReason) ? Math.ceil((reset.getTime() - Date.now()) / 1000) : /hourly/i.test(exactReason) ? 3660 : /concurrent|minut/i.test(exactReason) ? 120 : 1800;
       }
       throw new Error(`${models} ${probe ? "probe" : "download"} HTTP ${response.status} · ${reason || "provider reason unavailable"}`);
     }
@@ -553,7 +561,7 @@ async function syncExactRuns(upToDate = new Set()) {
 
           const fallback = /daily/i.test(reason)
             ? Math.ceil((reset.getTime() - Date.now()) / 1000)
-            : /hourly/i.test(reason) ? 3660 : 1800;
+            : /hourly/i.test(reason) ? 3660 : /concurrent|minut/i.test(reason) ? 120 : 1800;
 
           const result = await worker("/api/forecast/ingest", {
             method: "POST",
@@ -742,7 +750,7 @@ if (response.status === 429) {
           ) - date.getTime()
         ) / 1000)
       : /hourly/i.test(reason) ? 3660
-      : /minut/i.test(reason) ? 120
+      : /concurrent|minut/i.test(reason) ? 120
       : 1800;
   }
 
