@@ -2,6 +2,11 @@ name: Wind2Plane forecast sync
 
 # cron-job.org dispatches this workflow every 30 minutes.
 on:
+  push:
+    branches: [main]
+    paths:
+      - runner/forecast-runner.mjs
+      - .github/workflows/forecast-sync.yml
   workflow_dispatch:
     inputs:
       dry_run:
