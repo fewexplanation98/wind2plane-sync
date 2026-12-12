@@ -126,6 +126,9 @@ log(`Spots: ${spots.length} · models: ${models.length}`);
 
 const standardPaused = batchBlockedUntil > Date.now();
 const exactPaused = exactBlockedUntil > Date.now();
+for (const [channel, until] of [["Standard", batchBlockedUntil], ["Single Runs", exactBlockedUntil]]) {
+  if (until > Date.now()) log(`${channel} API cooldown until ${new Date(until).toISOString()}`);
+}
 if (standardPaused && exactPaused) {
   log('Both Open-Meteo endpoints are in cooldown.');
   finish(0);
@@ -359,7 +362,6 @@ async function syncGfs(run) {
 
   // Probe the gust grid first, since it can lag behind the 0.13° grid.
   await exact("ncep_gfs025", ["wind_gusts_10m"], true);
-  await exact("ncep_gfs013", ["wind_speed_10m", "wind_direction_10m"], true);
   const alternate = await exact("ncep_gfs025", ["wind_gusts_10m"]);
   const wind = await exact("ncep_gfs013", ["wind_speed_10m", "wind_direction_10m", "is_day"]);
   const utc = new Date(run * 1000).toISOString();
@@ -500,7 +502,8 @@ async function syncExactRuns(upToDate = new Set()) {
     const latest = metadata[models.indexOf(id)]?.value?.last_run_initialisation_time ?? 0;
 
     const stored = runs[id] ?? 0;
-    const backfill = shortAxes.includes(id) || repairModels.includes(id);
+    const backfill = repairModels.includes(id) ||
+      (["ecmwf_ifs", "icon_eu"].includes(id) && shortAxes.includes(id));
 
     const targetRuns = [...new Set([
       ...(latest > 0 ? [latest] : []),
@@ -747,8 +750,8 @@ if (response.status === 429) {
 
   console.log(`::warning::Open-Meteo 429 (${reason}); cooldown ${Math.round(seconds / 60)} min`);
 
-  if (!DRY)
-    await worker("/api/forecast/ingest", {
+  if (!DRY) {
+    const result = await worker("/api/forecast/ingest", {
       method: "POST",
       body: JSON.stringify({
         type: "rate_limit",
@@ -757,6 +760,8 @@ if (response.status === 429) {
         reason
       })
     });
+    if (!result.ok) fail("Worker could not persist Standard API cooldown");
+  }
 
   await syncExactRuns();
   finish(0);
