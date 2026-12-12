@@ -88,7 +88,8 @@ if (!DRY && TOKEN.length < 32)
 
 const auth = {
   authorization: "Bearer " + TOKEN,
-  "x-forecast-transport": PROXY ? "relay" : "direct"
+  "x-forecast-transport": PROXY ? "relay" : "direct",
+  "x-outlook-sync": "batch"
 };
 
 async function worker(path, init = {}) {
@@ -104,6 +105,15 @@ async function worker(path, init = {}) {
 
   const body = await response.json().catch(() => null);
   return { status: response.status, ok: response.ok, body };
+}
+
+async function completeOutlookBatch() {
+  if (DRY) return;
+  const response = await worker("/api/forecast/ingest", {
+    method: "POST",
+    body: JSON.stringify({ type: "heartbeat" })
+  });
+  if (!response.ok) fail("Worker could not acknowledge forecast batch: HTTP " + response.status);
 }
 
 // ---------------------------------------------------------------- state
@@ -687,11 +697,7 @@ if (standardPaused || !due.length) {
     fail("Open-Meteo run metadata unavailable for every model");
   }
 
-  if (!DRY)
-    await worker("/api/forecast/ingest", {
-      method: "POST",
-      body: JSON.stringify({ type: "heartbeat" })
-    });
+  await completeOutlookBatch();
 
   log(saved
     ? `Stored ${saved} exact model run(s).`
@@ -740,6 +746,7 @@ if (!response || response.status >= 500) {
   log(`Open-Meteo batch unavailable (${response?.status ?? "network error"}); trying exact model runs.`);
 
   const recovered = await syncExactRuns();
+  await completeOutlookBatch();
 
   if (!recovered)
     handleProviderOutage(
@@ -805,6 +812,7 @@ if (response.status === 429) {
   }
 
   await syncExactRuns();
+  await completeOutlookBatch();
   finish(0);
 }
 
@@ -887,6 +895,7 @@ for (const model of due) {
 }
 
 stored += await syncExactRuns(handled);
+await completeOutlookBatch();
 
 log(DRY
   ? "Dry run complete."
