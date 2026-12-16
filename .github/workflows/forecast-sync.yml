@@ -43,3 +43,12 @@ jobs:
           OM_PROXY_URL: ${{ secrets.OM_PROXY_URL }}
           OM_PROXY_KEY: ${{ secrets.OM_PROXY_KEY }}
         run: node runner/forecast-runner.mjs
+      - name: Sync Italian forecasts
+        if: ${{ !cancelled() }}
+        env:
+          WORKER_URL: ${{ secrets.WIND2PLANE_URL }}
+          FORECAST_INGEST_TOKEN: ${{ secrets.FORECAST_INGEST_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          OM_PROXY_URL: ${{ secrets.OM_PROXY_URL }}
+          OM_PROXY_KEY: ${{ secrets.OM_PROXY_KEY }}
+        run: node runner/italian-forecast-runner.mjs
