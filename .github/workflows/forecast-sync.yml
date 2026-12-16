@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - runner/forecast-runner.mjs
+      - runner/italian-forecast-runner.mjs
       - .github/workflows/forecast-sync.yml
   workflow_dispatch:
     inputs:
