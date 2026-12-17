@@ -2,7 +2,9 @@ const env = process.env;
 const worker = (env.WORKER_URL ?? "").replace(/\/+$/, "");
 const dryRun = /^(1|true)$/i.test(env.DRY_RUN ?? "");
 const fields = ["wind_speed_10m", "wind_gusts_10m", "wind_direction_10m"];
-const models = ["icon_eu", "ecmwf_ifs", "gfs_global", "meteofrance_arpege_europe", "meteofrance_arome_france_hd", "icon_d2"];
+const baseModels = ["icon_eu", "ecmwf_ifs", "gfs_global"];
+const models = [...baseModels, "meteofrance_arpege_europe", "meteofrance_arome_france_hd", "icon_d2"];
+const metadataIds = {icon_eu:"dwd_icon_eu", icon_d2:"dwd_icon_d2", gfs_global:"ncep_gfs013"};
 
 async function getJson(url, options = {}) {
   const response = await fetch(url, {...options, signal:options.signal ?? AbortSignal.timeout(25000)});
@@ -10,74 +12,68 @@ async function getJson(url, options = {}) {
   return response.json();
 }
 
-const metadataIds = {icon_eu:"dwd_icon_eu", icon_d2:"dwd_icon_d2", gfs_global:"ncep_gfs013"};
-const fallbackRefreshMs = 90 * 60000;
-
-async function updatedModelsSince(snapshotTime) {
-  const results = await Promise.allSettled(models.map(async model => {
-    const id = metadataIds[model] ?? model;
-    const metadata = await getJson("https://api.open-meteo.com/data/" + id + "/static/meta.json", {
-      cache:"no-store", signal:AbortSignal.timeout(6000),
-    });
-    const availability = metadata.last_run_availability_time;
-    if (!Number.isFinite(availability)) throw new Error("Missing model availability");
-    const modification = metadata.last_run_modification_time ?? availability;
-    return Math.max(availability, modification) * 1000 > snapshotTime ? model : null;
-  }));
-  return {
-    updated: results.flatMap(result => result.status === "fulfilled" && result.value ? [result.value] : []),
-    incomplete: results.some(result => result.status === "rejected"),
-  };
+async function downloadRun(model, run, spots) {
+  const params = new URLSearchParams({
+    latitude: spots.map(spot => spot.location.lat).join(","),
+    longitude: spots.map(spot => spot.location.lon).join(","),
+    models:model, run:new Date(run * 1000).toISOString().slice(0,16),
+    hourly:fields.join(","), wind_speed_unit:"kn", timezone:"Europe/Rome", forecast_days:"7",
+  });
+  const rows = await getJson("https://single-runs-api.open-meteo.com/v1/forecast?" + params);
+  if (!Array.isArray(rows) || rows.length !== spots.length) throw new Error("Wrong number of spots");
+  const feeds = rows.map(({hourly}) => {
+    if (!Array.isArray(hourly?.time) || !hourly.time.length ||
+        !fields.every(field => hourly[field]?.length === hourly.time.length)) {
+      throw new Error("Incomplete Italian hourly forecast");
+    }
+    return {hourly:{time:hourly.time,...Object.fromEntries(fields.map(field => [field,hourly[field]]))}};
+  });
+  const hasData = ({hourly}) => hourly.time.some((_, index) =>
+    fields.every(field => Number.isFinite(hourly[field][index])));
+  const covered = baseModels.includes(model) ? feeds.every(hasData) : feeds.some(hasData);
+  if (!covered) throw new Error("Run has no usable data for the required spots");
+  return feeds;
 }
 
 async function sync() {
   if (!worker) throw new Error("WORKER_URL is missing");
   if (!dryRun && (env.FORECAST_INGEST_TOKEN ?? "").length < 32) throw new Error("Italy ingest token is missing");
-  let current;
-  if (!dryRun) {
-    current = await getJson(worker + "/api/forecast/it", {cache:"no-store"});
-    const snapshotTime = Date.parse(current.time);
-    if (!current.stale && Number.isFinite(snapshotTime)) {
-      const {updated, incomplete} = await updatedModelsSince(snapshotTime);
-      if (!updated.length && (!incomplete || Date.now() - snapshotTime < fallbackRefreshMs)) {
-        console.log("Italian forecast: no new model data available.");
-        return;
-      }
-      if (updated.length) console.log("Italian forecast: new data for " + updated.join(", "));
+  const [current, catalogue] = await Promise.all([
+    dryRun ? {} : getJson(worker + "/api/forecast/it", {cache:"no-store"}),
+    getJson(worker + "/spots-it.json"),
+  ]);
+  const spots = catalogue.spots.filter(spot => spot.forecast_ready);
+  const feeds = {...current.feeds};
+  const modelMeta = {...current.modelMeta};
+  const fetchedAt = new Date().toISOString();
+  const updated = [];
+  for (const model of models) {
+    try {
+      const id = metadataIds[model] ?? model;
+      const metadata = await getJson("https://api.open-meteo.com/data/" + id + "/static/meta.json", {
+        cache:"no-store", signal:AbortSignal.timeout(6000),
+      });
+      const run = metadata.last_run_initialisation_time;
+      if (!Number.isSafeInteger(run) || run <= 0 ||
+          !Number.isFinite(metadata.last_run_availability_time) ||
+          metadata.last_run_availability_time * 1000 > Date.now()) continue;
+      if (run <= (modelMeta[model]?.last_run_initialisation_time ?? 0)) continue;
+      feeds[model] = await downloadRun(model, run, spots);
+      modelMeta[model] = {last_run_initialisation_time:run};
+      updated.push(model);
+      console.log(`Italy ${model}: downloaded ${new Date(run * 1000).toISOString()}`);
+    } catch (error) {
+      console.warn(`Italy ${model}: ${error.message}. Keeping the previous forecast.`);
     }
   }
-
-  const catalogue = await getJson(worker + "/spots-it.json");
-  const spots = catalogue.spots.filter(spot => spot.forecast_ready);
-  const params = new URLSearchParams({
-    latitude: spots.map(spot => spot.location.lat).join(","),
-    longitude: spots.map(spot => spot.location.lon).join(","),
-    models: models.join(","), hourly: fields.join(","), wind_speed_unit:"kn",
-    timezone:"Europe/Rome", forecast_days:"7",
-  });
-  const provider = new URL("/v1/forecast?" + params, env.OPEN_METEO_BASE || "https://api.open-meteo.com");
-  const proxy = env.OM_PROXY_URL && new URL(env.OM_PROXY_URL);
-  if (proxy) proxy.searchParams.set("u", provider.href);
-  const fetchedAt = new Date().toISOString();
-  const rows = await getJson(proxy || provider, proxy ? {headers:{"x-proxy-key":env.OM_PROXY_KEY ?? ""}} : {});
-  if (!Array.isArray(rows) || rows.length !== spots.length) throw new Error("Italian provider response has the wrong number of spots");
-  const feeds = Object.fromEntries(models.map(model => [model, rows.map(({hourly}) => {
-    if (!Array.isArray(hourly?.time) || !hourly.time.length) throw new Error("Missing Italian hourly axis");
-    return {hourly:{time:hourly.time,...Object.fromEntries(fields.map(field =>
-      [field,hourly[field + "_" + model] ?? Array(hourly.time.length).fill(null)]))}};
-  })]));
-  if (dryRun) {
-    console.log(`Italy dry run: ${spots.length} spots, ${models.length} model feeds downloaded.`);
-    return;
-  }
-  if (models.every(model => JSON.stringify(feeds[model]) === JSON.stringify(current?.feeds?.[model]))) {
-    console.log("Italian forecast: provider returned the same forecast data.");
+  if (dryRun || !updated.length) {
+    console.log(`Italy: ${dryRun ? updated.length + " exact runs downloaded in dry run" : "no new run saved"}.`);
     return;
   }
   const result = await getJson(worker + "/api/forecast/it/ingest", {
     method:"POST",
     headers:{"content-type":"application/json",authorization:"Bearer " + env.FORECAST_INGEST_TOKEN},
-    body:JSON.stringify({spot_ids:spots.map(spot=>spot.id),time:fetchedAt,feeds}),
+    body:JSON.stringify({spot_ids:spots.map(spot=>spot.id),time:fetchedAt,feeds,modelMeta}),
   });
   console.log(`Italy: ${result.stored ? "stored" : "already current"} · ${result.spots} spots · ${result.time}`);
 }
