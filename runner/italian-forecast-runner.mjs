@@ -53,11 +53,17 @@ async function sync() {
       const metadata = await getJson("https://api.open-meteo.com/data/" + id + "/static/meta.json?check=" + Math.floor(Date.now() / 60000), {
         cache:"no-store", signal:AbortSignal.timeout(6000),
       });
-      const run = metadata.last_run_initialisation_time;
-      if (!Number.isSafeInteger(run) || run <= 0 ||
+      const advertisedRun = metadata.last_run_initialisation_time;
+      if (!Number.isSafeInteger(advertisedRun) || advertisedRun <= 0 ||
           !Number.isFinite(metadata.last_run_availability_time) ||
           metadata.last_run_availability_time * 1000 > Date.now()) continue;
-      if (!dryRun && run <= (modelMeta[model]?.last_run_initialisation_time ?? 0)) continue;
+      const storedRun = modelMeta[model]?.last_run_initialisation_time ?? 0;
+      // The ECMWF metadata endpoint can lag behind the exact-run archive.
+      // Probe the next six-hour cycle once its normal publication lag has passed.
+      const nextEcmwfRun = Math.max(advertisedRun,storedRun) + 6 * 3600;
+      const run = model === "ecmwf_ifs" && nextEcmwfRun * 1000 <= Date.now() - 6 * 3600000
+        ? nextEcmwfRun : advertisedRun;
+      if (!dryRun && run <= storedRun) continue;
       // The exact-run endpoint rejects the entire request if any coordinate
       // falls outside the ICON-D2 grid. Reuse coverage from the current feed.
       const supported = model === "icon_d2" && current.spot_ids?.every((id,index) => id === spots[index]?.id)
