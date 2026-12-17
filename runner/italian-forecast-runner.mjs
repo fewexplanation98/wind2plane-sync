@@ -39,7 +39,7 @@ async function sync() {
   if (!worker) throw new Error("WORKER_URL is missing");
   if (!dryRun && (env.FORECAST_INGEST_TOKEN ?? "").length < 32) throw new Error("Italy ingest token is missing");
   const [current, catalogue] = await Promise.all([
-    dryRun ? {} : getJson(worker + "/api/forecast/it", {cache:"no-store"}),
+    getJson(worker + "/api/forecast/it", {cache:"no-store"}),
     getJson(worker + "/spots-it.json"),
   ]);
   const spots = catalogue.spots.filter(spot => spot.forecast_ready);
@@ -50,15 +50,25 @@ async function sync() {
   for (const model of models) {
     try {
       const id = metadataIds[model] ?? model;
-      const metadata = await getJson("https://api.open-meteo.com/data/" + id + "/static/meta.json", {
+      const metadata = await getJson("https://api.open-meteo.com/data/" + id + "/static/meta.json?check=" + Math.floor(Date.now() / 60000), {
         cache:"no-store", signal:AbortSignal.timeout(6000),
       });
       const run = metadata.last_run_initialisation_time;
       if (!Number.isSafeInteger(run) || run <= 0 ||
           !Number.isFinite(metadata.last_run_availability_time) ||
           metadata.last_run_availability_time * 1000 > Date.now()) continue;
-      if (run <= (modelMeta[model]?.last_run_initialisation_time ?? 0)) continue;
-      feeds[model] = await downloadRun(model, run, spots);
+      if (!dryRun && run <= (modelMeta[model]?.last_run_initialisation_time ?? 0)) continue;
+      // The exact-run endpoint rejects the entire request if any coordinate
+      // falls outside the ICON-D2 grid. Reuse coverage from the current feed.
+      const supported = model === "icon_d2" && current.spot_ids?.every((id,index) => id === spots[index]?.id)
+        ? spots.filter((_,index) => feeds[model]?.[index]?.hourly?.wind_speed_10m?.some(Number.isFinite))
+        : spots;
+      const requested = supported.length ? supported : spots;
+      const downloaded = await downloadRun(model, run, requested);
+      const time = downloaded[0].hourly.time;
+      const unavailable = {hourly:{time,...Object.fromEntries(fields.map(field => [field,Array(time.length).fill(null)]))}};
+      const bySpot = new Map(requested.map((spot,index) => [spot.id,downloaded[index]]));
+      feeds[model] = spots.map(spot => bySpot.get(spot.id) ?? unavailable);
       modelMeta[model] = {last_run_initialisation_time:run};
       updated.push(model);
       console.log(`Italy ${model}: downloaded ${new Date(run * 1000).toISOString()}`);
