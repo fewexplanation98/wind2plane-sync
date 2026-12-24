@@ -3,6 +3,7 @@
 import argparse
 import base64
 import os
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -344,11 +345,31 @@ def publish_grid(cache, origin, region, model, published, token):
         "model": model, "version": version, "regional": pointer.get("regional", False),
         "manifest": manifest, "chunks": chunks,
     }, separators=(",", ":")).encode()
-    request = Request(worker_grid_url(origin, region, "ingest"), data=payload, headers={
-        "authorization": "Bearer " + token, "content-type": "application/json",
-    }, method="POST")
-    with urlopen(request, timeout=35) as response:
-        result = json.load(response)
+    # Use the same HTTP client as the existing forecast ingest runner.
+    client = """
+      const parts = [];
+      for await (const part of process.stdin) parts.push(part);
+      const response = await fetch(process.argv[1], {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer ' + process.env.FORECAST_INGEST_TOKEN,
+          'content-type': 'application/json',
+        },
+        body: Buffer.concat(parts),
+        signal: AbortSignal.timeout(35000),
+      });
+      if (!response.ok) {
+        const payload = await response.json().catch(() => ({}));
+        throw Error('Map ingest HTTP ' + response.status +
+          (payload.error ? ': ' + payload.error : ''));
+      }
+      console.log(await response.text());
+    """
+    sent = subprocess.run(
+        ["node", "--input-type=module", "-e", client, worker_grid_url(origin, region, "ingest")],
+        input=payload, stdout=subprocess.PIPE, check=True, timeout=40,
+    )
+    result = json.loads(sent.stdout)
     if result.get("version") != version:
         raise ValueError(f"{model}: unexpected publish acknowledgement")
     print(model, "published", version, flush=True)

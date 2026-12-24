@@ -7,6 +7,8 @@ on:
     paths:
       - runner/forecast-runner.mjs
       - runner/italian-forecast-runner.mjs
+      - runner/refresh-map-grids.py
+      - runner/forecast-map-requirements.txt
       - .github/workflows/forecast-sync.yml
   workflow_dispatch:
     inputs:
