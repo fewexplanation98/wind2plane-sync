@@ -53,3 +53,26 @@ jobs:
           OM_PROXY_URL: ${{ secrets.OM_PROXY_URL }}
           OM_PROXY_KEY: ${{ secrets.OM_PROXY_KEY }}
         run: node runner/italian-forecast-runner.mjs
+
+  map-grids:
+    if: github.event_name == 'push' || inputs.dry_run == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        region: [nl, it]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: runner/forecast-map-requirements.txt
+      - run: python -m pip install -r runner/forecast-map-requirements.txt
+      - name: Publish new forecast map runs
+        env:
+          WORKER_URL: ${{ secrets.WIND2PLANE_URL }}
+          FORECAST_INGEST_TOKEN: ${{ secrets.FORECAST_INGEST_TOKEN }}
+          GRID_REGION: ${{ matrix.region }}
+        run: python -u runner/refresh-map-grids.py --region "$GRID_REGION" --cache "$RUNNER_TEMP/w2p-grid" --upload
