@@ -42,6 +42,30 @@ MODELS["meteofrance_arpege_europe"] = ("meteofrance_arpege_europe", (741, 521, -
 GFS_GUST_GRID = (1440, 721, -180, -90, .25, .25)
 
 
+EXTENDED_HORIZONS = {"icon_eu": 120, "ecmwf_ifs": 144, "gfs_global": 384}
+UPDATED_GRID_MODELS = {*EXTENDED_HORIZONS, "knmi_harmonie_arome_netherlands"}
+
+
+def forecast_times(model, wind_times, gust_times, run, first):
+    available = [t for t in map(iso, wind_times) if t in gust_times and t > run and t >= first]
+    if model not in EXTENDED_HORIZONS:
+        return [t for t in available if t <= first + timedelta(hours=120)]
+
+    last = run + timedelta(hours=EXTENDED_HORIZONS[model])
+    available = [t for t in available if t <= last]
+    selected = []
+    for t in available:
+        lead = (t - first).total_seconds() / 3600
+        # Keep detail for the next day, and retain progressively wider spacing
+        # further out so full-area grids fit the ingest request budget.
+        hour = (t - run).total_seconds() / 3600
+        if lead < 24 or hour % (3 if lead < 72 else 6 if lead < 168 else 12) == 0:
+            selected.append(t)
+    if available and available[-1] not in selected:
+        selected.append(available[-1])
+    return selected
+
+
 def iso(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
@@ -234,9 +258,13 @@ def update(model, folder, now, region, published=None):
         try:
             meta = metadata(path)
             run = iso(meta["reference_time"])
+            # DWD intermediate cycles only publish 30 hours. Select the most
+            # recent main cycle to keep the full ICON-EU horizon on the map.
+            if model == "icon_eu" and run.hour % 6 != 0:
+                continue
             if previous:
                 prior_run = iso(previous["run_utc"])
-                current_format = model != "knmi_harmonie_arome_netherlands" or previous["version"].endswith("-v2")
+                current_format = model not in UPDATED_GRID_MODELS or previous["version"].endswith("-v2")
                 full_coverage = not previous["version"].endswith("-regional")
                 if run < prior_run or (run == prior_run and current_format and full_coverage):
                     if errors:
@@ -261,8 +289,7 @@ def update(model, folder, now, region, published=None):
                 raise ValueError("Gust unavailable")
             gust_times = set(map(iso, gust_meta["valid_times"]))
             first = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=2)
-            times = [t for t in map(iso, meta["valid_times"]) if t in gust_times and
-                     max(first, run+timedelta(hours=1)) <= t <= first+timedelta(hours=120)]
+            times = forecast_times(model, meta["valid_times"], gust_times, run, first)
             if len(times) < 8:
                 raise ValueError("Forecast run incomplete")
             if dataset == "ecmwf_ifs" and "O1280" not in meta.get("crs_wkt",""):
@@ -288,7 +315,7 @@ def update(model, folder, now, region, published=None):
             valid = np.isfinite(values)
             ticks = np.full(values.shape,-32768,dtype="<i2")
             ticks[valid] = np.rint(values[valid]*19.438444924406).astype("<i2")
-            run_key = run.strftime("%Y%m%dT%H%MZ") + ("-v2" if model == "knmi_harmonie_arome_netherlands" else "")
+            run_key = run.strftime("%Y%m%dT%H%MZ") + ("-v2" if model in UPDATED_GRID_MODELS else "")
             package = destination / run_key
             package.mkdir(parents=True,exist_ok=True)
             chunks = []
