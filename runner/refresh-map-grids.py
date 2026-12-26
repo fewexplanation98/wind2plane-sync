@@ -93,10 +93,11 @@ class RangeFile:
     """Bounded range reads, shared across variable slices for one archive object."""
     block = 262_144
 
-    def __init__(self, path):
+    def __init__(self, path, byte_budget=40_000_000):
         self.length = int(request(path, "HEAD")[1]["Content-Length"])
         self.blocks = []
         self.bytes = 0
+        self.byte_budget = byte_budget
 
     def size(self, _path):
         return self.length
@@ -111,7 +112,7 @@ class RangeFile:
                 return data[start-left:end-left]
         left = start // self.block * self.block
         right = min(self.length, (end + self.block - 1) // self.block * self.block)
-        if self.bytes + right - left > 40_000_000:
+        if self.bytes + right - left > self.byte_budget:
             raise ValueError("Per-variable transfer limit reached")
         status, headers, data = request(path, headers={"Range": f"bytes={left}-{right-1}"}, limit=right-left)
         if status != 206 or headers.get("Content-Range") != f"bytes {left}-{right-1}/{self.length}" or len(data) != right-left:
@@ -182,7 +183,9 @@ def native_geometry(dataset, cache, bbox, nx, ny):
 
 def read_variable(path, meta, variable, grid, native, target_times, points, interpolate=True):
     url = BASE + path + variable + ".om"
-    remote = RangeFile(url)
+    # The wider Italian O1280 native slice spans more archive blocks than NL.
+    wide_ifs = path.startswith("data_run/ecmwf_ifs/") and len(points[0]) > NX * NY
+    remote = RangeFile(url,byte_budget=90_000_000 if wide_ifs else 40_000_000)
     reader = OmFileReader.from_fsspec(remote, url)
     times = list(map(iso, meta["valid_times"]))
     offset = len(times) - reader.shape[-1]
