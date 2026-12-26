@@ -341,10 +341,21 @@ def publish_grid(cache, origin, region, model, published, token):
         if len(gzip.decompress(raw)) != expected:
             raise ValueError(f"{model}: invalid chunk length in {filename}")
         chunks[filename] = base64.b64encode(raw).decode("ascii")
-    payload = json.dumps({
-        "model": model, "version": version, "regional": pointer.get("regional", False),
-        "manifest": manifest, "chunks": chunks,
-    }, separators=(",", ":")).encode()
+    # Keep the full spatial grid within the production Worker's request limit.
+    # Drop the latest hours first so current conditions remain available.
+    while True:
+        payload = json.dumps({
+            "model": model, "version": version, "regional": pointer.get("regional", False),
+            "manifest": manifest, "chunks": chunks,
+        }, separators=(",", ":")).encode()
+        if len(payload) <= 5_000_000:
+            break
+        if len(manifest["chunks"]) <= 2:
+            raise ValueError(f"{model}: forecast package exceeds the upload limit")
+        removed = manifest["chunks"].pop()
+        del chunks[removed["file"]]
+        del manifest["valid_times"][removed["start"]:]
+    print(model, "uploading", len(manifest["valid_times"]), "frames", len(payload), "bytes", flush=True)
     # Use the same HTTP client as the existing forecast ingest runner.
     client = """
       const parts = [];
