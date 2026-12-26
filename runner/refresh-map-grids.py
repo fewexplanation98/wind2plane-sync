@@ -284,7 +284,16 @@ def update(model, folder, now, region, published=None):
             if model == "gfs_global":
                 # The 0.13-degree archive lacks gust; use the 0.25-degree archive of the exact same run.
                 gust_path = path.replace("/ncep_gfs013/", "/ncep_gfs025/")
-                gust_meta = metadata(gust_path)
+                try:
+                    gust_meta = metadata(gust_path)
+                except HTTPError as error:
+                    # The paired archive can appear after the wind run. The
+                    # public catalog guarantees its previous entry is still valid.
+                    if error.code == 404 and published and now - iso(published["run_utc"]) < timedelta(hours=18):
+                        print(model, "awaiting gust archive for", run.isoformat(),
+                              "keeping published", published["version"], flush=True)
+                        return published["run_utc"]
+                    raise
                 gust_grid = GFS_GUST_GRID
                 if iso(gust_meta["reference_time"]) != run:
                     raise ValueError("GFS wind and gust runs differ")
