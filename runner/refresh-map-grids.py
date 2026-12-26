@@ -284,16 +284,10 @@ def update(model, folder, now, region, published=None):
             if model == "gfs_global":
                 # The 0.13-degree archive lacks gust; use the 0.25-degree archive of the exact same run.
                 gust_path = path.replace("/ncep_gfs013/", "/ncep_gfs025/")
-                try:
-                    gust_meta = metadata(gust_path)
-                except HTTPError as error:
-                    # The paired archive can appear after the wind run. The
-                    # public catalog guarantees its previous entry is still valid.
-                    if error.code == 404 and published and now - iso(published["run_utc"]) < timedelta(hours=18):
-                        print(model, "awaiting gust archive for", run.isoformat(),
-                              "keeping published", published["version"], flush=True)
-                        return published["run_utc"]
-                    raise
+                gust_meta = metadata(gust_path)
+                if G not in gust_meta["variables"]:
+                    print(model, "awaiting gust archive for", run.isoformat(), flush=True)
+                    return None
                 gust_grid = GFS_GUST_GRID
                 if iso(gust_meta["reference_time"]) != run:
                     raise ValueError("GFS wind and gust runs differ")
@@ -347,6 +341,11 @@ def update(model, folder, now, region, published=None):
             Path(handle.name).replace(pointer)
             return run.isoformat()
         except (OSError, RuntimeError, ValueError, IndexError) as error:
+            if model == "gfs_global" and isinstance(error, HTTPError) and error.code == 404:
+                paired_archive = BASE + path.replace("/ncep_gfs013/", "/ncep_gfs025/")
+                if error.url in {paired_archive + "meta.json", paired_archive + G + ".om"}:
+                    print(model, "awaiting paired gust archive:", path, flush=True)
+                    return None
             errors.append(f"{path}: {error}")
             print(model, errors[-1], flush=True)
             if len(errors) >= 3:
@@ -453,6 +452,8 @@ def main():
         for model,job in jobs.items():
             try:
                 run = job.result()
+                if run is None:
+                    continue
                 print(model,run,flush=True)
                 pointer = args.cache/model/"latest.json"
                 if args.upload and pointer.is_file() and json.loads(pointer.read_text())["run_utc"] == run:
