@@ -276,7 +276,10 @@ def update(model, folder, now, region, published=None):
                 suffix = "-v3" if model == "ecmwf_ifs" else "-v2"
                 current_format = model not in UPDATED_GRID_MODELS or previous["version"].endswith(suffix)
                 full_coverage = not previous["version"].endswith("-regional")
-                if run < prior_run or (run == prior_run and current_format and full_coverage):
+                # A complete ECMWF grid may precede the partial legacy run
+                # currently shown in the public catalog.
+                backfill_complete = model == "ecmwf_ifs" and not current_format
+                if (run < prior_run and not backfill_complete) or (run == prior_run and current_format and full_coverage):
                     if errors:
                         break
                     if run < prior_run and not full_coverage:
