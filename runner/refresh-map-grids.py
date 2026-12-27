@@ -46,12 +46,18 @@ EXTENDED_HORIZONS = {"icon_eu": 120, "ecmwf_ifs": 144, "gfs_global": 384}
 UPDATED_GRID_MODELS = {*EXTENDED_HORIZONS, "knmi_harmonie_arome_netherlands"}
 
 
+def forecast_horizon(model, run):
+    if model == "ecmwf_ifs" and run.hour in (0, 12):
+        return 240
+    return EXTENDED_HORIZONS[model]
+
+
 def forecast_times(model, wind_times, gust_times, run, first):
     available = [t for t in map(iso, wind_times) if t in gust_times and t > run and t >= first]
     if model not in EXTENDED_HORIZONS:
         return [t for t in available if t <= first + timedelta(hours=120)]
 
-    last = run + timedelta(hours=EXTENDED_HORIZONS[model])
+    last = run + timedelta(hours=forecast_horizon(model, run))
     available = [t for t in available if t <= last]
     selected = []
     for t in available:
@@ -267,7 +273,8 @@ def update(model, folder, now, region, published=None):
                 continue
             if previous:
                 prior_run = iso(previous["run_utc"])
-                current_format = model not in UPDATED_GRID_MODELS or previous["version"].endswith("-v2")
+                suffix = "-v3" if model == "ecmwf_ifs" else "-v2"
+                current_format = model not in UPDATED_GRID_MODELS or previous["version"].endswith(suffix)
                 full_coverage = not previous["version"].endswith("-regional")
                 if run < prior_run or (run == prior_run and current_format and full_coverage):
                     if errors:
@@ -296,6 +303,9 @@ def update(model, folder, now, region, published=None):
             gust_times = set(map(iso, gust_meta["valid_times"]))
             first = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=2)
             times = forecast_times(model, meta["valid_times"], gust_times, run, first)
+            if model == "ecmwf_ifs" and (not times or times[-1] < run + timedelta(hours=forecast_horizon(model, run))):
+                print(model, "awaiting full archive for", run.isoformat(), flush=True)
+                continue
             if len(times) < 8:
                 raise ValueError("Forecast run incomplete")
             if dataset == "ecmwf_ifs" and "O1280" not in meta.get("crs_wkt",""):
@@ -321,7 +331,8 @@ def update(model, folder, now, region, published=None):
             valid = np.isfinite(values)
             ticks = np.full(values.shape,-32768,dtype="<i2")
             ticks[valid] = np.rint(values[valid]*19.438444924406).astype("<i2")
-            run_key = run.strftime("%Y%m%dT%H%MZ") + ("-v2" if model in UPDATED_GRID_MODELS else "")
+            suffix = "-v3" if model == "ecmwf_ifs" else "-v2"
+            run_key = run.strftime("%Y%m%dT%H%MZ") + (suffix if model in UPDATED_GRID_MODELS else "")
             package = destination / run_key
             package.mkdir(parents=True,exist_ok=True)
             chunks = []
@@ -350,6 +361,8 @@ def update(model, folder, now, region, published=None):
             print(model, errors[-1], flush=True)
             if len(errors) >= 3:
                 break
+    if model == "ecmwf_ifs" and previous and not errors:
+        return previous["run_utc"]
     raise RuntimeError("; ".join(errors) or "No runs in archive")
 
 
