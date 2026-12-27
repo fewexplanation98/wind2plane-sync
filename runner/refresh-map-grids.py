@@ -189,9 +189,11 @@ def native_geometry(dataset, cache, bbox, nx, ny):
 
 def read_variable(path, meta, variable, grid, native, target_times, points, interpolate=True):
     url = BASE + path + variable + ".om"
-    # The wider Italian O1280 native slice spans more archive blocks than NL.
-    wide_ifs = path.startswith("data_run/ecmwf_ifs/") and len(points[0]) > NX * NY
-    remote = RangeFile(url,byte_budget=90_000_000 if wide_ifs else 40_000_000)
+    # Wide Italian grids need more archive blocks for these high-resolution models.
+    wide_high_resolution = len(points[0]) > NX * NY and path.startswith(
+        ("data_run/ecmwf_ifs/", "data_run/meteofrance_arome_france_hd/")
+    )
+    remote = RangeFile(url,byte_budget=90_000_000 if wide_high_resolution else 40_000_000)
     reader = OmFileReader.from_fsspec(remote, url)
     times = list(map(iso, meta["valid_times"]))
     offset = len(times) - reader.shape[-1]
