@@ -120,9 +120,14 @@ class RangeFile:
         right = min(self.length, (end + self.block - 1) // self.block * self.block)
         if self.bytes + right - left > self.byte_budget:
             raise ValueError("Per-variable transfer limit reached")
-        status, headers, data = request(path, headers={"Range": f"bytes={left}-{right-1}"}, limit=right-left)
-        if status != 206 or headers.get("Content-Range") != f"bytes {left}-{right-1}/{self.length}" or len(data) != right-left:
-            raise ValueError(f"Incomplete range for {path}")
+        expected_range = f"bytes {left}-{right-1}/{self.length}"
+        for attempt in range(3):
+            status, headers, data = request(path, headers={"Range": f"bytes={left}-{right-1}"}, limit=right-left)
+            if status == 206 and headers.get("Content-Range") == expected_range and len(data) == right-left:
+                break
+            if attempt == 2:
+                raise ValueError(f"Incomplete range for {path}")
+            time.sleep(attempt + 1)
         self.blocks.append((left, right, data))
         self.bytes += len(data)
         return data[start-left:end-left]
@@ -362,6 +367,13 @@ def update(model, folder, now, region, published=None):
                 if error.url in {paired_archive + "meta.json", paired_archive + G + ".om"}:
                     print(model, "awaiting paired gust archive:", path, flush=True)
                     return None
+            # OmFileReader wraps the RangeFile error before returning it to Python.
+            incomplete_gust_range = f"Incomplete range for {BASE}{path}{G}.om"
+            if (model == "ecmwf_ifs" and published and
+                incomplete_gust_range in str(error) and
+                now - iso(published["run_utc"]) <= timedelta(hours=24)):
+                print(model, "awaiting complete gust archive:", path, flush=True)
+                return None
             errors.append(f"{path}: {error}")
             print(model, errors[-1], flush=True)
             if len(errors) >= 3:
