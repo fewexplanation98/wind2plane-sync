@@ -255,7 +255,32 @@ def interpolate_regular(axes, values, query):
     return RegularGridInterpolator(axes,values,bounds_error=False,fill_value=np.nan)(query)
 
 
-def update(model, folder, now, region, published=None):
+def archive_pending(error, path, gust_path):
+    files = {BASE + prefix + name for prefix in (path, gust_path)
+             for name in ("meta.json", *(field + ".om" for field in (U,V,G,SPEED,DIRECTION)))}
+    if isinstance(error, HTTPError):
+        return error.url in files and (error.code == 404 or error.code == 429 or 500 <= error.code < 600)
+    # OmFileReader includes the URL when it wraps a short range read.
+    return any(f"Incomplete range for {url}" in str(error) for url in files)
+
+
+def published_grid_is_usable(origin, region, model, published, now):
+    if not origin or not published:
+        return False
+    try:
+        version = published["version"]
+        if not timedelta(0) <= now - iso(published["run_utc"]) <= timedelta(hours=24):
+            return False
+        url = worker_grid_url(origin, region, f"{model}/{version}/manifest.json")
+        with urlopen(url, timeout=15) as response:
+            manifest = json.load(response)
+        times = [iso(value) for value in manifest["valid_times"]]
+        return bool(times and times[0] <= now and times[-1] >= now + timedelta(hours=2))
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
+def update(model, folder, now, region, published=None, origin=""):
     dataset, grid = MODELS[model]
     viewport = [-1.2,34.3,22,47.9] if region == "it" else BBOX
     regional = region == "it" and model in {"icon_d2","meteofrance_arome_france_hd"}
@@ -269,8 +294,9 @@ def update(model, folder, now, region, published=None):
     previous = json.loads(pointer.read_text()) if pointer.is_file() else {}
     if published and (not previous or iso(published["run_utc"]) > iso(previous["run_utc"])):
         previous = published
-    errors = []
+    errors, pending = [], []
     for path in archive_runs(dataset, now):
+        gust_path = path
         try:
             meta = metadata(path)
             run = iso(meta["reference_time"])
@@ -287,7 +313,7 @@ def update(model, folder, now, region, published=None):
                 # currently shown in the public catalog.
                 backfill_complete = model == "ecmwf_ifs" and not current_format
                 if (run < prior_run and not backfill_complete) or (run == prior_run and current_format and full_coverage):
-                    if errors:
+                    if errors or pending:
                         break
                     if run < prior_run and not full_coverage:
                         errors.append("Full-coverage replacement is not available yet")
@@ -362,25 +388,25 @@ def update(model, folder, now, region, published=None):
             Path(handle.name).replace(pointer)
             return run.isoformat()
         except (OSError, RuntimeError, ValueError, IndexError) as error:
-            if model == "gfs_global" and isinstance(error, HTTPError) and error.code == 404:
-                paired_archive = BASE + path.replace("/ncep_gfs013/", "/ncep_gfs025/")
-                if error.url in {paired_archive + "meta.json", paired_archive + G + ".om"}:
-                    print(model, "awaiting paired gust archive:", path, flush=True)
-                    return None
-            # OmFileReader wraps the RangeFile error before returning it to Python.
-            incomplete_gust_range = f"Incomplete range for {BASE}{path}{G}.om"
-            if (model == "ecmwf_ifs" and published and
-                incomplete_gust_range in str(error) and
-                now - iso(published["run_utc"]) <= timedelta(hours=24)):
-                print(model, "awaiting complete gust archive:", path, flush=True)
-                return None
+            if archive_pending(error, path, gust_path):
+                message = f"{path}: {error}"
+                if isinstance(error, HTTPError):
+                    message += f" ({error.url})"
+                pending.append(message)
+                print(model, "archive pending:", message, flush=True)
+                if len(pending) >= 3:
+                    break
+                continue
             errors.append(f"{path}: {error}")
             print(model, errors[-1], flush=True)
             if len(errors) >= 3:
                 break
-    if model == "ecmwf_ifs" and previous and not errors:
+    if pending and not errors and published_grid_is_usable(origin,region,model,published,now):
+        print(model, "keeping the published grid and retrying next check", flush=True)
+        return None
+    if model == "ecmwf_ifs" and previous and not errors and not pending:
         return previous["run_utc"]
-    raise RuntimeError("; ".join(errors) or "No runs in archive")
+    raise RuntimeError("; ".join(errors + pending) or "No runs in archive")
 
 
 
@@ -478,7 +504,7 @@ def main():
     )]
     failures = 0
     with ThreadPoolExecutor(max_workers=2 if args.region == "it" else 6) as pool:
-        jobs = {model:pool.submit(update,model,args.cache,now,args.region,published.get(model)) for model in selected}
+        jobs = {model:pool.submit(update,model,args.cache,now,args.region,published.get(model),origin) for model in selected}
         for model,job in jobs.items():
             try:
                 run = job.result()
