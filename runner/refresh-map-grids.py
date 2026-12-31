@@ -119,7 +119,7 @@ class RangeFile:
         left = start // self.block * self.block
         right = min(self.length, (end + self.block - 1) // self.block * self.block)
         if self.bytes + right - left > self.byte_budget:
-            raise ValueError("Per-variable transfer limit reached")
+            raise ValueError(f"Per-variable transfer limit reached for {path} ({self.byte_budget} bytes)")
         expected_range = f"bytes {left}-{right-1}/{self.length}"
         for attempt in range(3):
             status, headers, data = request(path, headers={"Range": f"bytes={left}-{right-1}"}, limit=right-left)
@@ -194,11 +194,14 @@ def native_geometry(dataset, cache, bbox, nx, ny):
 
 def read_variable(path, meta, variable, grid, native, target_times, points, interpolate=True):
     url = BASE + path + variable + ".om"
-    # Wide Italian grids need more archive blocks for these high-resolution models.
-    wide_high_resolution = len(points[0]) > NX * NY and path.startswith(
-        ("data_run/ecmwf_ifs/", "data_run/meteofrance_arome_france_hd/")
-    )
-    remote = RangeFile(url,byte_budget=90_000_000 if wide_high_resolution else 40_000_000)
+    # The wider Italian domain and extended GFS horizon touch more archive blocks.
+    byte_budget = 40_000_000
+    if len(points[0]) > NX * NY:
+        if path.startswith("data_run/ncep_gfs013/"):
+            byte_budget = 120_000_000
+        elif path.startswith(("data_run/ecmwf_ifs/", "data_run/meteofrance_arome_france_hd/", "data_run/ncep_gfs025/")):
+            byte_budget = 90_000_000
+    remote = RangeFile(url,byte_budget=byte_budget)
     reader = OmFileReader.from_fsspec(remote, url)
     times = list(map(iso, meta["valid_times"]))
     offset = len(times) - reader.shape[-1]
